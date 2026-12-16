@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { tr } from '../hooks/i18n'
-import { cells, detail, isFailure, isKept, isOpen, norm, padCells, wrapLines, wrapRows } from '../hooks/themes'
+import { cells, detail, graphRows, groupSteps, isFailure, isKept, isOpen, metroGrid, metroModel, norm, padCells, promptLines, treeRows, wrapLines, wrapRows } from '../hooks/themes'
 
 const PANE = {
   plugin: 'step-flow',
@@ -19,6 +19,11 @@ const PANE = {
 
 const TOOL = 'mcp__step-flow__step'
 
+// What the plugin registered as tools, by name: the description each reaches the model with.
+const registered: Record<string, string> = {}
+// The argument hint of each command it registered.
+const hints: Record<string, string | undefined> = {}
+
 // `lang`: the `language` setting (null = unset); `env`: LANG / LC_ALL.
 const setup = async (
   $: any,
@@ -35,8 +40,16 @@ const setup = async (
 
     return { value: undefined }
   })
-  on('tool.register', () => ({ value: {} }))
-  on('command.register', () => ({ value: { command: 'x' } }))
+  on('tool.register', (_: any, e: any) => {
+    registered[e.name] = e.description
+
+    return { value: {} }
+  })
+  on('command.register', (_: any, e: any) => {
+    hints[e.name] = e.argumentHint
+
+    return { value: { command: 'x' } }
+  })
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -303,7 +316,7 @@ test('/flow-theme with no argument shows the picker; a pick sets, saves and hide
   expect(r.text).toBe('테마 목록을 패널에 띄웠습니다.')
   const ui = await mount($)
   const sel = await ui.find({ type: 'Select', key: 'theme-picker' })
-  expect(sel.props.options.map((o: any) => o.value)).toEqual(['1', '2', '3', '4', '5', '7'])
+  expect(sel.props.options.map((o: any) => o.value)).toEqual(['1', '2', '3', '4', '5', '7', '8', '9', '10'])
   expect(sel.props.options[2].label).toBe('3  Compact  (current)')
   expect(sel.props.options[0].label).toBe('1  Cards')
   expect(sel.props.value).toBe('3')
@@ -1304,9 +1317,9 @@ test('docked: the window and the footer fill exactly bodyRows', async ($, on) =>
   await cmd($, 'flow-theme')
   const open = await mountPinned($)
   const k2 = ((await open.findAll({}))[0].children as any[])
-  // header, window, summary, picker (title + 6 options + close = 8), rule, input
+  // header, window, summary, picker (title + 9 options + close = 11), rule, input
   expect(k2).toHaveLength(6)
-  expect(k2[1].props.height).toBe(7)
+  expect(k2[1].props.height).toBe(4)
   expect(await open.find({ type: 'Select', key: 'theme-picker' })).toBeDefined()
   await open.unmount()
 })
@@ -2748,5 +2761,1472 @@ test('an open choice cut at its budget never splits an emoji', async ($, on) => 
   expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text)).toBe(false)
   // a lone surrogate reaches the tree as U+FFFD
   expect(text.includes('\uFFFD')).toBe(false)
+  await ui.unmount()
+})
+
+
+// ---- prompts as the roots of the list ----
+
+const typed = ($: any, text: string, extra: Record<string, unknown> = {}) =>
+  $.prompt.submit({ text, origin: { kind: 'composer' }, ...extra })
+// A prompt and a step of the same millisecond sort prompt first, so tests that need an order wait one millisecond.
+const tick = () => {
+  const t = Date.now()
+  while (Date.now() === t) {}
+}
+const passPrompt = (on: any) => on('prompt.submit', (_: any, e: any) => ({ text: e.text, context: e.context }))
+const promptButtons = async (ui: any) =>
+  (await ui.findAll({ type: 'Button' })).filter((b: any) => String(b.key).startsWith('prompt:'))
+const btnIs = (key: string) => (x: any) => x.type === 'Button' && x.key === key
+const promptIs = (word: string) => (x: any) =>
+  x.type === 'Button' && String(x.key).startsWith('prompt:') && textOf(x).includes(word)
+const isCell = (x: any) => x.type === 'Box' && x.props.width === 3 && x.props.backgroundColor
+// the bar's blocks, not the summary footer (also one row high)
+const isBar = (x: any) => x.type === 'Box' && x.props.height === 1 && x.props.backgroundColor && x.props.backgroundColor !== 'inverseText'
+
+// a before any prompt; then the first prompt with b and c; then the second with d
+const seedPrompts = async ($: any) => {
+  await step($, 'a', { title: '설치A', status: 'done' })
+  tick()
+  await typed($, '첫째 요청')
+  tick()
+  await step($, 'b', { title: '빌드B', status: 'done' })
+  tick()
+  await step($, 'c', { title: '린트C', status: 'done' })
+  tick()
+  await typed($, '둘째 요청')
+  tick()
+  await step($, 'd', { title: '배포D', status: 'done' })
+}
+
+test('prompts: a typed prompt (composer, bridge) is recorded; a command, isMeta, plugin, notification, blank, no-origin or dropped one is not', async ($, on) => {
+  let mode: 'ok' | 'drop' = 'ok'
+  on('prompt.submit', (_: any, e: any) => (mode === 'drop' ? { drop: 'busy' } : { text: e.text, context: e.context }))
+  await setup($, on)
+  await typed($, '  첫 프롬프트  ')
+  await typed($, '브리지 프롬프트', { origin: { kind: 'bridge' } })
+  await typed($, '/flow', { command: { name: 'flow', args: '' } })
+  await typed($, '숨은 프롬프트', { isMeta: true })
+  await typed($, '플러그인 프롬프트', { origin: { kind: 'plugin', name: 'step-flow' } })
+  await typed($, '알림 프롬프트', { origin: { kind: 'task-notification' } })
+  await typed($, '예약 프롬프트', { origin: { kind: 'scheduled-trigger' } })
+  await typed($, ' \n ')
+  await (typed as any)($, '출처 없음', { origin: undefined })
+  mode = 'drop'
+  await typed($, '거절된 프롬프트')
+  const ui = await mount($)
+  const rows = (await promptButtons(ui)).map((b: any) => rowLines(b)[0] ?? '')
+  expect(rows).toHaveLength(2)
+  expect(rows[0]).toMatch(/^\d\d:\d\d {2}❯ 첫 프롬프트 +$/)
+  expect(rows[1]).toContain('브리지 프롬프트')
+  expect(JSON.stringify((await ui.findAll({}))[0])).not.toContain('플러그인 프롬프트')
+  await ui.unmount()
+})
+
+test('prompts: the text is kept whole to 4000 characters, only the newest 100 stay, and the pane\'s own decision prompt is not recorded', async ($, on) => {
+  const sent: string[] = []
+  on('prompt.submit', (_: any, e: any) => {
+    sent.push(e.text)
+
+    return { text: e.text, context: e.context }
+  })
+  await setup($, on)
+  await typed($, '가'.repeat(5000))
+  const ui = await mount($)
+  await ui.press({ key: (await promptButtons(ui))[0].key })
+  expect((await ui.find({ type: 'Text', text: /^가+$/ })).text).toBe('가'.repeat(4000))
+  await ui.unmount()
+
+  await cmd($, 'flow-clear')
+  for (let i = 1; i <= 105; i++) await typed($, 'p' + i)
+  // a narrow pane keeps the 100 rows inside the size guard, so only the cap leaves some out
+  const narrow = await mount($, { bodyColumns: 20 })
+  const rows = (await promptButtons(narrow)).map((b: any) => rowLines(b)[0] ?? '')
+  expect(rows).toHaveLength(100)
+  expect(rows[0]).toContain('p6')
+  expect(rows[99]).toContain('p105')
+  await narrow.unmount()
+
+  await cmd($, 'flow-clear')
+  await step($, 'q1', DECISION)
+  tick()
+  await typed($, '결정 전 요청')
+  tick()
+  await step($, 'x1', { title: '이후 단계', status: 'done' })
+  const ui2 = await mount($)
+  await ui2.press({ key: 'q1' })
+  await ui2.press({ key: 'decide-A' })
+  expect(sent.at(-1)).toContain('이후 단계 1개')
+  expect(await promptButtons(ui2)).toHaveLength(1)
+  await ui2.unmount()
+})
+
+test('step: branch is trimmed, cut to 40 characters and left out when blank; the step detail shows it as the first row under the rule', async ($, on) => {
+  await setup($, on)
+  await blocked($, 'b1', { branch: '  서브에이전트 A  ' })
+  await step($, 'b2', { title: '긴 갈래', status: 'done', branch: 'x'.repeat(60) })
+  await step($, 'b3', { title: '공백 갈래', status: 'done', branch: '   ' })
+  await step($, 'b4', { title: '갈래 없음', status: 'done' })
+  const ui = await mount($)
+  await ui.press({ key: 'b1' })
+  const all = await ui.findAll({})
+  const at = (f: (x: any) => boolean) => all.findIndex(f)
+  const label = at((x: any) => x.type === 'Text' && x.text === '갈래')
+  expect(all[at((x: any) => x.type === 'Text' && x.text === '서브에이전트 A')]).toBeDefined()
+  expect(label).toBeGreaterThan(at((x: any) => x.type === 'Text' && /^─+$/.test(x.text ?? '')))
+  expect(label).toBeLessThan(at((x: any) => x.type === 'Text' && x.text === '원인'))
+  await ui.press({ key: 'back' })
+  await ui.press({ key: 'b2' })
+  expect(await ui.find({ type: 'Text', text: 'x'.repeat(40) })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'x'.repeat(41) })).toBeUndefined()
+  for (const key of ['b3', 'b4']) {
+    await ui.press({ key: 'back' })
+    await ui.press({ key })
+    expect(await ui.find({ type: 'Text', text: /^갈래$/ }), key).toBeUndefined()
+  }
+  await ui.unmount()
+})
+
+test('groupSteps: a prompt comes before a step of the same time, one without steps is a group, steps before the first prompt have none', () => {
+  const p = (id: string, ts: number) => ({ id, ts, at: '10:00', text: id })
+  const s = (id: string, ts: number) => ({ id, ts, at: '10:00', title: id, status: 'done' as const })
+  const g = groupSteps([p('p1', 10), p('p2', 20), p('p3', 30)], [s('a', 5), s('b', 10), s('c', 25)])
+  expect(g.map(x => [x.prompt?.id, x.steps.map(y => y.id)])).toEqual([
+    [undefined, ['a']],
+    ['p1', ['b']],
+    ['p2', ['c']],
+    ['p3', []],
+  ])
+  expect(groupSteps([], [s('a', 1)]).map(x => x.steps.length)).toEqual([1])
+  expect(groupSteps([], [])).toEqual([])
+})
+
+test('prompts: every theme, docked or not, draws a prompt row above its steps; header, cells and bar stand once', async ($, on) => {
+  passPrompt(on)
+  await setup($, on)
+  await seedPrompts($)
+  for (const id of [1, 2, 3, 4, 5, 7]) {
+    await cmd($, 'flow-theme', String(id))
+    for (const docked of [false, true]) {
+      const label = 'theme ' + id + (docked ? ' docked' : '')
+      const ui = docked ? await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } }) : await mount($)
+      const all = await ui.findAll({})
+      const at = (f: (x: any) => boolean) => all.findIndex(f)
+      const [a, b, c, d] = ['a', 'b', 'c', 'd'].map(k => at(btnIs(k)))
+      const p1 = at(promptIs('첫째 요청'))
+      const p2 = at(promptIs('둘째 요청'))
+      expect([a, b, c, d, p1, p2].every(x => x >= 0), label).toBe(true)
+      expect(a < p1 && p1 < b && b < c && c < p2 && p2 < d, label).toBe(true)
+      const head = at((x: any) => x.type === 'Text' && x.text === '시각')
+      expect(all.filter((x: any) => x.type === 'Text' && x.text === '시각'), label).toHaveLength(id === 7 ? 1 : 0)
+      if (id === 7) expect(head, label).toBeLessThan(a)
+      expect(all.filter(isCell), label).toHaveLength(id === 4 ? 4 : 0)
+      if (id === 4) expect(at(isCell), label).toBeLessThan(a)
+      expect(all.filter(isBar), label).toHaveLength(id === 3 ? 1 : 0)
+      if (id === 3) expect(at(isBar), label).toBeGreaterThan(d)
+      await ui.unmount()
+    }
+  }
+})
+
+test('prompts: theme 5 hangs the steps of a prompt from it (├─, ╰─ when alone); steps before any prompt keep the tree', async ($, on) => {
+  passPrompt(on)
+  await setup($, on, { theme: 5 })
+  await step($, 'a', { title: '앞 단계1', status: 'done' })
+  await step($, 'a2', { title: '앞 단계2', status: 'done' })
+  tick()
+  await typed($, '첫째 요청')
+  tick()
+  for (const id of ['c', 'd', 'e']) await step($, id, { title: '단계' + id, status: 'done' })
+  tick()
+  await typed($, '둘째 요청')
+  tick()
+  await step($, 'f', { title: '단계f', status: 'done' })
+  for (const docked of [false, true]) {
+    const ui = docked ? await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } }) : await mount($)
+    const drawn = textOf((await ui.findAll({}))[0])
+    const count = (s: string) => drawn.split(s).length - 1
+    expect([count('╭─'), count('├─'), count('╰─')].join(), String(docked)).toBe('1,2,3')
+    await ui.unmount()
+  }
+})
+
+test('prompts: only prompts and no steps: no empty text, no header, cells or bar, and the docked rows add up to the lines drawn', async ($, on) => {
+  passPrompt(on)
+  await setup($, on)
+  await typed($, '하나')
+  await typed($, '둘')
+  await typed($, '가나다라 '.repeat(30))
+  for (const id of [1, 2, 3, 4, 5, 7]) {
+    await cmd($, 'flow-theme', String(id))
+    const plain = await mount($)
+    expect(await plain.find({ type: 'Text', text: /아직 기록한 단계가 없습니다/ }), 'theme ' + id).toBeUndefined()
+    expect((await plain.findAll({})).filter((x: any) => isBar(x) || isCell(x)), 'theme ' + id).toHaveLength(0)
+    await plain.unmount()
+    const probe = await mountPinned($, { scroll: { offset: 0, bodyRows: 40 } })
+    const lines = (await promptButtons(probe)).map((b: any) => rowLines(b).length)
+    await probe.unmount()
+    expect(lines, 'theme ' + id).toEqual([1, 1, 2])
+    // content rows: the prompt lines and a blank row between prompts; the footer takes 3
+    const total = lines.reduce((x: number, y: number) => x + y, 0) + lines.length - 1
+    const fit = await mountPinned($, { scroll: { offset: 0, bodyRows: total + 3 } })
+    expect(await markers(fit), 'theme ' + id).toEqual({ up: undefined, down: undefined })
+    await fit.unmount()
+    const tight = await mountPinned($, { scroll: { offset: 0, bodyRows: total + 2 } })
+    const m = await markers(tight)
+    expect(m.up !== undefined || m.down !== undefined, 'theme ' + id).toBe(true)
+    await tight.unmount()
+  }
+})
+
+test('prompt row: HH:MM, ❯ and the bold text, at most 2 lines filled to the width, the second cut with … and never through a character', async ($, on) => {
+  passPrompt(on)
+  await setup($, on)
+  await typed($, '짧은\n요청   입니다')
+  tick()
+  await typed($, '가나다라 마바사아 '.repeat(20))
+  tick()
+  await typed($, '😀'.repeat(200))
+  const ui = await mount($)
+  const rows = (await promptButtons(ui)).map((b: any) => rowLines(b))
+  expect(rows.map((r: string[]) => r.length)).toEqual([1, 2, 2])
+  for (const r of rows) for (const line of r) expect(cells(line)).toBe(60)
+  expect(rows[0]?.[0]).toMatch(/^\d\d:\d\d {2}❯ 짧은 요청 입니다 +$/)
+  expect(rows[1]?.[1]).toMatch(/^ {9}\S.*…\s*$/)
+  expect(rows[2]?.[1]).toMatch(/^ {9}(?:😀)+…\s*$/u)
+  const button = (await promptButtons(ui))[0]
+  // children: the time, two spaces, ❯, a space, the bold text, the padding
+  const [time, , mark, , text] = button.children
+  expect([time.props.color, mark.props.color, text.props.weight]).toEqual(['inactive', 'claude', 'bold'])
+  await ui.unmount()
+  // the same cut as a pure function, through every width
+  for (let width = 12; width < 70; width++) {
+    const lines = promptLines('😀'.repeat(200) + ' 끝', width)
+    expect(lines).toHaveLength(2)
+    expect(lines.every(l => cells(l) <= Math.max(1, width - 9))).toBe(true)
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(lines.join(''))).toBe(false)
+  }
+})
+
+test('prompt detail: a press opens the whole text, ← 목록 goes back to the list, and a question asked there stays with it', async ($, on) => {
+  let sent = ''
+  passPrompt(on)
+  on('session.messages', () => ({ value: [] }))
+  on('model.complete', (_: any, e: any) => {
+    sent = JSON.stringify(e.prompt)
+
+    return { value: { isAnswered: true, text: '프롬프트 답', usage: USAGE } }
+  })
+  await setup($, on)
+  await typed($, '첫째 요청\n\n  둘째 줄입니다 '.padEnd(90, '.'))
+  tick()
+  await typed($, '다른 요청')
+  tick()
+  await step($, 'a', { title: '설치A', status: 'done' })
+  const ui = await mount($)
+  const [one, two] = await promptButtons(ui)
+  await ui.press({ key: one.key })
+  expect(await ui.find({ type: 'Text', text: ' 프롬프트 ' })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: '첫째 요청' }))).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^ {2}둘째 줄입니다 \.+$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'back' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'a' })).toBeUndefined()
+  await ui.input({ key: 'btw:0', text: '이 요청에 대한 질문', kind: 'submit' })
+  expect(await ui.find({ type: 'Markdown' })).toBeDefined()
+  expect(sent).not.toContain('사용자가 보고 있는 단계')
+  await ui.press({ key: 'back' })
+  expect(await ui.find({ type: 'Button', key: 'a' })).toBeDefined()
+  await ui.press({ key: two.key })
+  expect(await ui.find({ type: 'Markdown' })).toBeUndefined()
+  await ui.press({ key: 'back' })
+  await ui.press({ key: one.key })
+  expect(await ui.find({ type: 'Markdown' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('prompt detail, docked: the text scrolls like a step detail and ← 목록 stays pinned', async ($, on) => {
+  passPrompt(on)
+  await setup($, on)
+  await typed($, Array.from({ length: 40 }, (_, i) => '줄 ' + (i + 1)).join('\n'))
+  const ui = await mountPinned($)
+  await ui.press({ key: (await promptButtons(ui))[0].key })
+  expect(await ui.find({ type: 'Button', key: 'back' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^줄 1$/ })).toBeDefined()
+  expect((await markers(ui)).down).toBeDefined()
+  await scrollBy($, 100)
+  expect(await ui.find({ type: 'Text', text: /^줄 40$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^줄 1$/ })).toBeUndefined()
+  expect((await markers(ui)).up).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'back' })).toBeDefined()
+  await ui.press({ key: 'back' })
+  expect((await promptButtons(ui)).length).toBe(1)
+  expect(await ui.find({ type: 'Button', key: 'back' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('prompts: /flow-clear removes them; the summary counts steps only', async ($, on) => {
+  passPrompt(on)
+  await setup($, on)
+  await seedPrompts($)
+  const ui = await mount($)
+  expect(await promptButtons(ui)).toHaveLength(2)
+  expect(await ui.find({ type: 'Text', text: /^단계 4개, 결정 필요 0개, 중단 0개, 보류 0개$/ })).toBeDefined()
+  await ui.unmount()
+  await cmd($, 'flow-clear')
+  const after = await mount($)
+  expect(await promptButtons(after)).toHaveLength(0)
+  expect(await after.find({ type: 'Text', text: /아직 기록한 단계가 없습니다/ })).toBeDefined()
+  await after.unmount()
+  await typed($, '지운 뒤 요청')
+  const again = await mount($)
+  expect(await promptButtons(again)).toHaveLength(1)
+  await again.unmount()
+})
+
+test('prompts: 100 long prompts among steps stay inside the size guard, keep the newest prompt and the prompt of a kept step', async ($, on) => {
+  passPrompt(on)
+  await setup($, on)
+  const long = '가나다라 마바사아 '.repeat(30)
+  for (let i = 1; i <= 100; i++) {
+    await typed($, i + ' ' + long)
+    tick()
+    if (i === 40) await blocked($, 'kept', { title: '남는 중단', cause: '원인', notDone: ['못 한 일'] })
+    else await step($, 's' + String(i).padStart(3, '0'), { title: 's' + String(i).padStart(3, '0'), status: 'done' })
+    tick()
+  }
+  const ui = await mount($)
+  const all = await ui.findAll({ type: 'Button' })
+  const prompts = all.filter((b: any) => String(b.key).startsWith('prompt:'))
+  const steps = all.filter((b: any) => /^(s\d{3}|kept)$/.test(b.key))
+  // done step: 800 + title + 2 * 60 for one row; prompt: 800 + 2 * 60 * 2 lines; the kept step 800 + title + 120 + its two fields
+  const guard = (steps.length - 1) * 924 + (800 + 5 + 120 + 302 + 304) + prompts.length * 1040
+  expect(guard).toBeLessThanOrEqual(90000)
+  expect(prompts.length).toBeLessThan(100)
+  expect(textOf(prompts[prompts.length - 1])).toContain('100 가나다라')
+  const keptAt = all.findIndex((b: any) => b.key === 'kept')
+  expect(keptAt).toBeGreaterThan(-1)
+  const before = all.slice(0, keptAt).filter((b: any) => String(b.key).startsWith('prompt:'))
+  expect(textOf(before[before.length - 1])).toContain('40 가나다라')
+  // every shown step has its prompt above it
+  for (const [i, b] of all.entries()) if (/^(s\d{3}|kept)$/.test(b.key)) expect(all.slice(0, i).some((x: any) => String(x.key).startsWith('prompt:'))).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /^앞선 \d+개 단계는 숨겼습니다$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+
+// ---- themes 8 (Graph) and 9 (Groups): the steps of a prompt split into branches ----
+
+// A step as the pure layout functions take it.
+const sn = (id: string, at: string, title: string, branch?: string, status = 'done'): any => ({
+  id,
+  ts: 1,
+  at,
+  title,
+  status,
+  ...(branch ? { branch } : {}),
+})
+// two trunk steps, two branches taking turns, a trunk step
+const BRANCHED = [
+  sn('s1', '13:07', '소스 구조 확인'),
+  sn('s2', '13:09', '설계 확정'),
+  sn('s3', '13:12', '프롬프트 행 그리기', '화면 구현'),
+  sn('s4', '13:13', 'README 갱신', '문서 갱신'),
+  sn('s5', '13:15', '가지 그리기', '화면 구현'),
+  sn('s6', '13:16', '가이드 영상 갱신', '문서 갱신', 'blocked'),
+  sn('s7', '13:20', '테스트 통과'),
+]
+const PROMPT_TEXT = '내 프롬프트도 기록하고 가지로 나눠 보여줘'
+const recordSteps = async ($: any, list: any[]) => {
+  for (const s of list) {
+    tick()
+    const input = { title: s.title, ...(s.branch ? { branch: s.branch } : {}) }
+    if (s.status === 'blocked') await blocked($, s.id, input)
+    else await step($, s.id, { ...input, status: 'done' })
+  }
+}
+// The lines a list draws, top to bottom: every Button's lines (prompts and steps), and the rows that are no Button (a
+// branch row, a branch head: seven blank cells of time, tree characters, a name).
+const drawnLines = async (ui: any) =>
+  (await ui.findAll({})).flatMap((x: any) =>
+    x.type === 'Button'
+      ? rowLines(x)
+      : x.type === 'Text' && /^ {7}[├╭╰─][─┼╮│ ]* +\S/.test(textOf(x))
+        ? [textOf(x)]
+        : [],
+  )
+// The rail columns drawn beside field rows and gaps: the tree-colored Texts holding only a rail.
+const railTexts = async (ui: any) =>
+  (await ui.findAll({ type: 'Text' }))
+    .filter((x: any) => x.props.color === 'subtle' && /^ {7}[│ ]*$/.test(textOf(x).split('\n')[0] ?? ''))
+    .map((x: any) => textOf(x))
+const expectLines = (got: string[], want: (string | RegExp)[], label: string) => {
+  expect(got.length, label + ' ' + JSON.stringify(got)).toBe(want.length)
+  want.forEach((w, i) => {
+    if (typeof w === 'string') expect(got[i], label + ' ' + i).toBe(w)
+    else expect(got[i], label + ' ' + i).toMatch(w)
+  })
+}
+const PROMPT_LINE = /^\d\d:\d\d {2}❯ 내 프롬프트도 기록하고 가지로 나눠 보여줘 *$/
+const GRAPH_SCREEN = [
+  PROMPT_LINE,
+  /^\d\d:\d\d {2}✓ {5}소스 구조 확인 *$/,
+  /^\d\d:\d\d {2}✓ {5}설계 확정 *$/,
+  '       ├─╮   화면 구현',
+  /^\d\d:\d\d {2}│ ✓ {3}프롬프트 행 그리기 *$/,
+  '       ├─┼─╮ 문서 갱신',
+  /^\d\d:\d\d {2}│ │ ✓ README 갱신 *$/,
+  /^\d\d:\d\d {2}│ ✓ │ 가지 그리기 *$/,
+  /^\d\d:\d\d {2}│ {3}✗ 가이드 영상 갱신 {2}중단 +$/,
+  /^\d\d:\d\d {2}✓ {5}테스트 통과 *$/,
+]
+const GROUPS_SCREEN = [
+  PROMPT_LINE,
+  /^\d\d:\d\d {2}├─ ✓ 소스 구조 확인 *$/,
+  /^\d\d:\d\d {2}├─ ✓ 설계 확정 *$/,
+  '       ├─ 화면 구현',
+  /^\d\d:\d\d {2}│ {2}├─ ✓ 프롬프트 행 그리기 *$/,
+  /^\d\d:\d\d {2}│ {2}╰─ ✓ 가지 그리기 *$/,
+  '       ├─ 문서 갱신',
+  /^\d\d:\d\d {2}│ {2}├─ ✓ README 갱신 *$/,
+  /^\d\d:\d\d {2}│ {2}╰─ ✗ 가이드 영상 갱신 {2}중단 +$/,
+  /^\d\d:\d\d {2}╰─ ✓ 테스트 통과 *$/,
+]
+
+test('the tool description reaches the model whole: at most 4096 characters', async ($, on) => {
+  await setup($, on)
+  const described = registered.step ?? ''
+  expect(described.length).toBeGreaterThan(1000)
+  expect(described.length).toBeLessThanOrEqual(4096)
+  expect(described).toContain('branch = when the work for one prompt splits into two or more independent lines of work')
+})
+
+test('theme 8 layout: a lane from 1 at a branch\'s first step, freed after its last, branch rows, │ in between', () => {
+  const rows = graphRows(BRANCHED)
+  expect(rows.map(r => r.kind + ':' + r.cols.join(''))).toEqual([
+    'step:✓     ',
+    'step:✓     ',
+    'branch:├─╮   ',
+    'step:│ ✓   ',
+    'branch:├─┼─╮ ',
+    'step:│ │ ✓ ',
+    'step:│ ✓ │ ',
+    'step:│   ✗ ',
+    'step:✓     ',
+  ])
+  expect(rows.map(r => (r.kind === 'step' ? r.lane : -1))).toEqual([0, 0, -1, 1, -1, 2, 1, 2, 0])
+  expect(rows.map(r => (r.kind === 'branch' ? r.branch : ''))).toEqual(['', '', '화면 구현', '', '문서 갱신', '', '', '', ''])
+  // the rows after the first of a step: its own cell is │ while its lane goes on
+  expect(rows.flatMap(r => (r.kind === 'step' ? [r.rest.join('')] : []))).toEqual([
+    '│     ',
+    '│     ',
+    '│ │   ',
+    '│ │ │ ',
+    '│   │ ',
+    '│     ',
+    '      ',
+  ])
+  // a freed lane is taken again, the smallest free one first, and the trunk line ends after its last row
+  const reuse = graphRows([sn('a', '1', 'a', 'x'), sn('b', '1', 'b'), sn('c', '1', 'c', 'y'), sn('d', '1', 'd', 'z'), sn('e', '1', 'e', 'y')])
+  expect(reuse.map(r => r.kind + ':' + r.cols.join(''))).toEqual([
+    'branch:├─╮   ',
+    'step:│ ✓   ',
+    'step:✓     ',
+    'branch:├─╮   ',
+    'step:│ ✓   ',
+    'branch:╰─┼─╮ ',
+    'step:  │ ✓ ',
+    'step:  ✓   ',
+  ])
+  // no branch at all: two cells (the glyph and a space), the glyph of the status
+  const flat = graphRows([sn('a', '1', 'a'), sn('b', '1', 'b', undefined, 'blocked')])
+  expect(flat.map(r => r.cols.join(''))).toEqual(['✓ ', '✗ '])
+  expect(graphRows([])).toEqual([])
+})
+
+test('theme 8 draws the layout: a prompt row, then the steps with their lanes, in a Button each, docked or not', async ($, on) => {
+  passPrompt(on)
+  await setup($, on, { theme: 8 })
+  await typed($, PROMPT_TEXT)
+  await recordSteps($, BRANCHED)
+  for (const docked of [false, true]) {
+    const ui = docked ? await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } }) : await mount($)
+    expectLines(await drawnLines(ui), GRAPH_SCREEN, 'docked ' + docked)
+    // the Buttons are the steps' own lines only: the branch rows are no Button, and a step is one Button
+    expect((await ui.findAll({ type: 'Button' })).map((b: any) => b.key).filter((k: string) => !k.startsWith('prompt:'))).toEqual(
+      BRANCHED.map(s => s.id),
+    )
+    // the trunk and a lane that goes on run beside the failed step's fields, in the tree color
+    const rails = await railTexts(ui)
+    expect(rails.length).toBeGreaterThan(0)
+    expect(rails.every((r: string) => r.split('\n').every(l => l === '       │     '))).toBe(true)
+    // the status glyph keeps its color; the lane characters are the tree color
+    const glyph = (await ui.findAll({ type: 'Text', text: '✗' }))[0]
+    expect(glyph.props.color).toBe('error')
+    const lanes = (await ui.findAll({ type: 'Text', text: /[│├╮┼]/ })).filter((x: any) => x.props.mono)
+    expect(lanes.length).toBeGreaterThan(5)
+    expect(lanes.every((x: any) => x.props.color === 'subtle')).toBe(true)
+    await ui.unmount()
+  }
+})
+
+test('theme 8: a wrapped title and the fields of a failed step carry the lanes on; no line is wider than the pane', async ($, on) => {
+  passPrompt(on)
+  await setup($, on, { theme: 8 })
+  const long = '가나다라마바사 아자차카타파하 '.repeat(3).trim()
+  await typed($, '길게')
+  tick()
+  await step($, 'a1', { title: '첫 단계', status: 'done' })
+  tick()
+  await blocked($, 'a2', { title: '막힌 단계', branch: '갈래A', cause: '원인 하나', notDone: ['못 한 일'] })
+  tick()
+  await step($, 'a3', { title: long, status: 'done', branch: '갈래B' })
+  tick()
+  await step($, 'a4', { title: '갈래A 둘째', status: 'done', branch: '갈래A' })
+  tick()
+  await blocked($, 'a5', { title: '갈래B 막힘', branch: '갈래B', cause: '원인 둘' })
+  tick()
+  await step($, 'a6', { title: '끝 단계', status: 'done' })
+  for (const docked of [false, true]) {
+    const ui = docked ? await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } }) : await mount($)
+    const lines = await drawnLines(ui)
+    expect(lines.every((l: string) => cells(l) <= 60), 'width ' + docked).toBe(true)
+    // the long title wraps in what is left after the time and the three lanes (60 - 7 - 6), each line under the lanes
+    const wrapped = rowLines(await ui.find({ type: 'Button', key: 'a3' }))
+    expect(wrapped.length).toBeGreaterThan(1)
+    expect(wrapped[0]).toMatch(/^\d\d:\d\d {2}│ │ ✓ 가나다라마바사/)
+    for (const l of wrapped.slice(1)) {
+      expect(l).toMatch(/^ {7}│ │ │ \S/)
+      expect(cells(l)).toBe(60)
+    }
+    // fields: a lane's own cell is │ until its last step, then a space; the gap after a failed step has the lanes too
+    const rails = await railTexts(ui)
+    const first = ' '.repeat(7) + '│ │   '
+    const second = ' '.repeat(7) + '│     '
+    expect(rails.filter((r: string) => r.split('\n').every(l => l === first)).length, 'rail ' + docked).toBeGreaterThanOrEqual(4)
+    expect(rails.filter((r: string) => r.split('\n').every(l => l === second)).length, 'rail ' + docked).toBeGreaterThanOrEqual(3)
+    // the last step is the last row: nothing is drawn after it
+    expect(lines[lines.length - 1]).toMatch(/^\d\d:\d\d {2}✓ {5}끝 단계 *$/)
+    await ui.unmount()
+  }
+  // no branch in the group: the graph is two cells wide and the title starts after them
+  await cmd($, 'flow-clear')
+  await step($, 'p1', { title: '하나', status: 'done' })
+  await blocked($, 'p2', { title: '둘' })
+  const ui = await mount($)
+  const lines = await drawnLines(ui)
+  expect(lines[0]).toMatch(/^\d\d:\d\d {2}✓ 하나 *$/)
+  expect(lines[1]).toMatch(/^\d\d:\d\d {2}✗ 둘 {2}중단 +$/)
+  await ui.unmount()
+})
+
+test('theme 9 layout: trunk steps and one branch per name, ├─ ╰─ by the last child, a 3-cell indent, ╭─ ── without a prompt', () => {
+  const view = (rows: any[]) => rows.map(r => (r.kind === 'head' ? ['head', r.lead, r.name] : ['step', r.node.id, r.lead, r.cont]))
+  expect(view(treeRows(BRANCHED, true))).toEqual([
+    ['step', 's1', '├─', '│    '],
+    ['step', 's2', '├─', '│    '],
+    ['head', '├─', '화면 구현'],
+    ['step', 's3', '│  ├─', '│  │    '],
+    ['step', 's5', '│  ╰─', '│       '],
+    ['head', '├─', '문서 갱신'],
+    ['step', 's4', '│  ├─', '│  │    '],
+    ['step', 's6', '│  ╰─', '│       '],
+    ['step', 's7', '╰─', '     '],
+  ])
+  // a branch as the last child: the indent starts with a space; without a prompt the first child is ╭─
+  const [a, b, c] = [sn('a', '1', 'a'), sn('b', '1', 'b', 'x'), sn('c', '1', 'c', 'x')]
+  expect(view(treeRows([a, b, c], false))).toEqual([
+    ['step', 'a', '╭─', '│    '],
+    ['head', '╰─', 'x'],
+    ['step', 'b', '   ├─', '   │    '],
+    ['step', 'c', '   ╰─', '        '],
+  ])
+  expect(treeRows([a, sn('d', '1', 'd'), sn('e', '1', 'e')], false).map(r => r.lead)).toEqual(['╭─', '├─', '╰─'])
+  expect(view(treeRows([a], false))).toEqual([['step', 'a', '──', '     ']])
+  expect(view(treeRows([a], true))).toEqual([['step', 'a', '╰─', '     ']])
+  expect(view(treeRows([b], false))).toEqual([['head', '──', 'x'], ['step', 'b', '   ╰─', '        ']])
+  expect(treeRows([], true)).toEqual([])
+})
+
+test('theme 9 draws the layout: head rows, indented steps, ├─ ╰─, the trunk beside the fields of a failed step', async ($, on) => {
+  passPrompt(on)
+  await setup($, on, { theme: 9 })
+  await typed($, PROMPT_TEXT)
+  await recordSteps($, BRANCHED)
+  for (const docked of [false, true]) {
+    const ui = docked ? await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } }) : await mount($)
+    expectLines(await drawnLines(ui), GROUPS_SCREEN, 'docked ' + docked)
+    // drawn in the order of the branches: a branch's steps together
+    expect((await ui.findAll({ type: 'Button' })).map((b: any) => b.key).filter((k: string) => !k.startsWith('prompt:'))).toEqual(
+      ['s1', 's2', 's3', 's5', 's4', 's6', 's7'],
+    )
+    // the trunk (and no inner line, the step is the last of its branch) beside the failed step's fields and the gap after
+    const rails = await railTexts(ui)
+    expect(rails.length).toBe(6)
+    expect(rails.every((r: string) => r === '       │       ')).toBe(true)
+    await ui.unmount()
+  }
+})
+
+test('theme 9: a group without a prompt is a tree of its own; a last branch indents with a space; a wrapped title keeps the rails', async ($, on) => {
+  passPrompt(on)
+  await setup($, on, { theme: 9 })
+  const long = '가나다라마바사 아자차카타파하 '.repeat(3).trim()
+  await step($, 'a1', { title: '앞 단계', status: 'done' })
+  tick()
+  await step($, 'b1', { title: long, status: 'done', branch: '끝 갈래' })
+  tick()
+  await step($, 'b2', { title: '갈래 둘째', status: 'done', branch: '끝 갈래' })
+  for (const docked of [false, true]) {
+    const ui = docked ? await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } }) : await mount($)
+    const lines = await drawnLines(ui)
+    expect(lines.slice(0, 2)).toEqual([expect.stringMatching(/^\d\d:\d\d {2}╭─ ✓ 앞 단계 *$/), '       ╰─ 끝 갈래'])
+    expect(lines[2]).toMatch(/^\d\d:\d\d {5}├─ ✓ 가나다라마바사/)
+    // the title wraps in what is left after the indent (60 - 15), the lines after the first keep the branch's line
+    const wrapped = lines.slice(2, -1)
+    expect(wrapped.length).toBeGreaterThan(1)
+    for (const l of wrapped.slice(1)) {
+      expect(l).toMatch(/^ {10}│ {4}\S/)
+      expect(cells(l)).toBe(60)
+    }
+    expect(lines[lines.length - 1]).toMatch(/^\d\d:\d\d {5}╰─ ✓ 갈래 둘째 *$/)
+    await ui.unmount()
+  }
+  // a single trunk step with a prompt above hangs from it; alone and without one it is ──
+  await cmd($, 'flow-clear')
+  await step($, 'c1', { title: '혼자', status: 'done' })
+  const ui = await mount($)
+  expect((await drawnLines(ui))[0]).toMatch(/^\d\d:\d\d {2}── ✓ 혼자 *$/)
+  await ui.unmount()
+})
+
+test('themes 8 and 9, docked or not: a press on a step opens it; docked, the rows add up to the lines drawn', async ($, on) => {
+  passPrompt(on)
+  await setup($, on)
+  await typed($, PROMPT_TEXT)
+  await recordSteps($, BRANCHED)
+  for (const id of [8, 9]) {
+    await cmd($, 'flow-theme', String(id))
+    for (const docked of [false, true]) {
+      const label = 'theme ' + id + (docked ? ' docked' : '')
+      const ui = docked ? await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } }) : await mount($)
+      await ui.press({ key: 's3' })
+      expect(await ui.find({ type: 'Button', key: 'back' }), label).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: '화면 구현' }), label).toBeDefined()
+      await ui.press({ key: 'back' })
+      await ui.press({ key: 's6' })
+      expect(await ui.find({ type: 'Text', text: /^원인$/ }), label).toBeDefined()
+      await ui.press({ key: 'back' })
+      await ui.unmount()
+    }
+    // the lines drawn: the Buttons' lines, the branch or head rows, one rail row per field row (10 + 6 here)
+    const probe = await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } })
+    const total = (await drawnLines(probe)).length + (await railTexts(probe)).reduce((n: number, r: string) => n + r.split('\n').length, 0)
+    await probe.unmount()
+    expect(total, 'theme ' + id).toBe(16)
+    // the footer takes 3: the list fits exactly with them, one row less shows a scroll marker
+    const fit = await mountPinned($, { scroll: { offset: 0, bodyRows: total + 3 } })
+    expect(await markers(fit), 'theme ' + id).toEqual({ up: undefined, down: undefined })
+    await fit.unmount()
+    const tight = await mountPinned($, { scroll: { offset: 0, bodyRows: total + 2 } })
+    const m = await markers(tight)
+    expect(m.up !== undefined || m.down !== undefined, 'theme ' + id).toBe(true)
+    await tight.unmount()
+  }
+})
+
+test('/flow-theme 8 and 9 set and save the theme and list it in the picker; a stored 8 or 9 is read back; two prompts draw two groups', async ($, on) => {
+  const stored: Record<string, unknown> = {}
+  passPrompt(on)
+  await setup($, on, stored)
+  expect(hints['flow-theme']).toBe('[1|2|3|4|5|7|8|9|10]')
+  await recordSteps($, [sn('pre', '', '프롬프트 전')])
+  tick()
+  await typed($, '첫째 요청')
+  await recordSteps($, [sn('g1', '', '앞 일'), sn('g2', '', '갈래 일', 'X'), sn('g3', '', '갈래 이어서', 'X')])
+  tick()
+  await typed($, '둘째 요청')
+  await recordSteps($, [sn('h1', '', '뒤 일'), sn('h2', '', '다른 갈래', 'Y')])
+  // the steps before the first prompt first (a group of their own), then each prompt with its steps
+  const two = (pre: RegExp, a: (string | RegExp)[]) => [pre, /^\d\d:\d\d {2}❯ 첫째 요청 *$/, ...a.slice(0, 4), /^\d\d:\d\d {2}❯ 둘째 요청 *$/, ...a.slice(4)]
+  const wants: Record<number, (string | RegExp)[]> = {
+    8: two(/^\d\d:\d\d {2}✓ 프롬프트 전 *$/, [
+      /^\d\d:\d\d {2}✓ {3}앞 일 *$/,
+      '       ╰─╮ X',
+      /^\d\d:\d\d {4}✓ 갈래 일 *$/,
+      /^\d\d:\d\d {4}✓ 갈래 이어서 *$/,
+      /^\d\d:\d\d {2}✓ {3}뒤 일 *$/,
+      '       ╰─╮ Y',
+      /^\d\d:\d\d {4}✓ 다른 갈래 *$/,
+    ]),
+    9: two(/^\d\d:\d\d {2}── ✓ 프롬프트 전 *$/, [
+      /^\d\d:\d\d {2}├─ ✓ 앞 일 *$/,
+      '       ╰─ X',
+      /^\d\d:\d\d {5}├─ ✓ 갈래 일 *$/,
+      /^\d\d:\d\d {5}╰─ ✓ 갈래 이어서 *$/,
+      /^\d\d:\d\d {2}├─ ✓ 뒤 일 *$/,
+      '       ╰─ Y',
+      /^\d\d:\d\d {5}╰─ ✓ 다른 갈래 *$/,
+    ]),
+  }
+  const names: Record<number, string> = { 8: 'Graph', 9: 'Groups' }
+  for (const id of [8, 9]) {
+    const r = await cmd($, 'flow-theme', String(id))
+    expect(r.text).toBe('테마를 ' + id + '번(' + names[id] + ')으로 바꿨습니다.')
+    expect(stored.theme).toBe(id)
+    const ui = await mount($)
+    expectLines(await drawnLines(ui), wants[id] as (string | RegExp)[], 'theme ' + id)
+    await ui.unmount()
+  }
+  await cmd($, 'flow-theme')
+  const picker = await mount($)
+  const sel = await picker.find({ type: 'Select', key: 'theme-picker' })
+  expect(sel.props.options.slice(-3).map((o: any) => o.label)).toEqual(['8  Graph', '9  Groups  (current)', '10  Metro'])
+  await picker.select({ key: 'theme-picker', value: '8' })
+  expect(stored.theme).toBe(8)
+  await picker.unmount()
+})
+
+test('themes 8 and 9: a long branch name is one line cut with …, never wider than the pane', async ($, on) => {
+  await setup($, on)
+  const name = '가나다라마바사아자차'.repeat(4)
+  await step($, 'n1', { title: '첫', status: 'done', branch: name })
+  for (const id of [8, 9]) {
+    await cmd($, 'flow-theme', String(id))
+    for (const docked of [false, true]) {
+      const ui = docked ? await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } }) : await mount($)
+      const row = (await drawnLines(ui))[0] as string
+      // 60 cells less the time column and the tree characters, the name ends in … and fits whole characters
+      expect(row, 'theme ' + id).toMatch(/^ {7}[├╭╰─][─┼╮ ]* 가나다라마바사아자차가나/)
+      expect(row.endsWith('…')).toBe(true)
+      expect(cells(row)).toBeLessThanOrEqual(60)
+      expect(cells(row)).toBeGreaterThanOrEqual(58)
+      await ui.unmount()
+    }
+  }
+})
+
+test('themes 8 and 9: 200 steps in several branches, or each in a branch of its own, stay inside the size guard', async ($, on) => {
+  passPrompt(on)
+  await setup($, on)
+  const record = async (branchOf: (i: number) => string | undefined) => {
+    await cmd($, 'flow-clear')
+    for (let i = 0; i < 200; i++) {
+      if (i % 70 === 0) {
+        tick()
+        await typed($, '요청 ' + i)
+      }
+      tick()
+      const branch = branchOf(i)
+      await step($, 'z' + String(i).padStart(3, '0'), {
+        title: '단계 ' + i + ' 가나다라 마바사아 자차카타',
+        status: 'done',
+        ...(branch ? { branch } : {}),
+      })
+    }
+  }
+  for (const [name, branchOf] of [
+    ['several', (i: number) => (i % 6 === 0 ? undefined : '갈래' + (i % 5))],
+    ['own', (i: number) => '갈래 ' + i],
+    ['ten lanes', (i: number) => '갈래' + (i % 10)],
+  ] as const) {
+    await record(branchOf)
+    for (const id of [8, 9]) {
+      await cmd($, 'flow-theme', String(id))
+      for (const docked of [false, true]) {
+        const ui = docked ? await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } }) : await mount($)
+        const size = JSON.stringify((await ui.findAll({}))[0]).length
+        expect(size, name + ' theme ' + id + ' ' + docked).toBeLessThanOrEqual(100000)
+        expect((await ui.findAll({ type: 'Button' })).length).toBeGreaterThan(50)
+        await ui.unmount()
+      }
+    }
+  }
+})
+
+
+// ---- review fixes: the hiding order, the trunk end, the narrow graph, the rewritten prompt ----
+
+test('X1 visible: 100 pairs of a prompt and a done step at 60 columns keep a run of the newest steps, each prompt with its step', async ($, on) => {
+  passPrompt(on)
+  await setup($, on)
+  for (let i = 1; i <= 100; i++) {
+    tick()
+    await typed($, i + ' 요청 ' + '가나다라 마바사아 '.repeat(12))
+    tick()
+    await step($, 's' + String(i).padStart(3, '0'), { title: 's' + String(i).padStart(3, '0'), status: 'done' })
+  }
+  const ui = await mount($)
+  const all = (await ui.findAll({ type: 'Button' })).map((b: any) => String(b.key))
+  const steps = all.filter((k: string) => /^s\d{3}$/.test(k))
+  expect(steps.length).toBeGreaterThanOrEqual(30)
+  // contiguous, ending with the newest
+  steps.forEach((k: string, i: number) => expect(k).toBe('s' + String(100 - steps.length + 1 + i).padStart(3, '0')))
+  // every prompt is followed by the step of its group
+  all.forEach((k: string, i: number) => {
+    if (k.startsWith('prompt:')) expect(/^s\d{3}$/.test(all[i + 1] ?? '')).toBe(true)
+  })
+  expect(JSON.stringify((await ui.findAll({}))[0]).length).toBeLessThanOrEqual(100000)
+  expect(await ui.find({ type: 'Text', text: new RegExp('^앞선 ' + (100 - steps.length) + '개 단계는 숨겼습니다$') })).toBeDefined()
+  await ui.unmount()
+})
+
+test('X1 visible: 100 long prompts with no step, then 60 steps: all 60 steps are shown', async ($, on) => {
+  passPrompt(on)
+  await setup($, on)
+  for (let i = 1; i <= 100; i++) {
+    tick()
+    await typed($, i + ' ' + '가나다라 마바사아 '.repeat(30))
+  }
+  for (let i = 1; i <= 60; i++) {
+    tick()
+    await step($, 's' + String(i).padStart(3, '0'), { title: 's' + String(i).padStart(3, '0'), status: 'done' })
+  }
+  const ui = await mount($)
+  const all = (await ui.findAll({ type: 'Button' })).map((b: any) => String(b.key))
+  expect(all.filter((k: string) => /^s\d{3}$/.test(k))).toHaveLength(60)
+  expect(all.filter((k: string) => k.startsWith('prompt:')).length).toBeLessThan(100)
+  expect(JSON.stringify((await ui.findAll({}))[0]).length).toBeLessThanOrEqual(100000)
+  expect(await ui.find({ type: 'Text', text: /^앞선 \d+개 단계는 숨겼습니다$/ }, { soft: true } as any).catch(() => undefined)).toBeUndefined()
+  await ui.unmount()
+})
+
+test('X2 theme 8: the trunk ends at a branch row with nothing of it after: ╰ and not ├', async ($, on) => {
+  expect(graphRows([sn('a', '1', 'a'), sn('b', '1', '배포', '배포')]).map(r => r.cols.join(''))).toEqual(['✓   ', '╰─╮ ', '  ✓ '])
+  // a later trunk step or a later branch row keeps the ├
+  expect(graphRows([sn('a', '1', 'a', 'x'), sn('b', '1', 'b')]).map(r => r.cols.join(''))[0]).toBe('├─╮ ')
+  passPrompt(on)
+  await setup($, on, { theme: 8 })
+  await typed($, '배포해')
+  await recordSteps($, [sn('a', '1', '준비'), sn('b', '1', '배포 단계', '배포')])
+  for (const docked of [false, true]) {
+    const ui = docked ? await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } }) : await mount($)
+    const lines = await drawnLines(ui)
+    expect(lines.some((l: string) => /^ {7}╰─╮ 배포 *$/.test(l)), 'docked ' + docked + ' ' + JSON.stringify(lines)).toBe(true)
+    expect(lines.some((l: string) => l.includes('├'))).toBe(false)
+    await ui.unmount()
+  }
+})
+
+test('X3 theme 8: ten open branches in 30 columns draw as theme 9; two branches in 60 columns keep the graph', async ($, on) => {
+  passPrompt(on)
+  await setup($, on, { theme: 8 })
+  await typed($, '많은 갈래')
+  const list: any[] = []
+  for (let r = 0; r < 2; r++) for (let i = 0; i < 10; i++) list.push(sn('b' + r + i, '1', '단계 ' + r + i, '갈래' + i))
+  await recordSteps($, list)
+  let total = 0
+  for (const docked of [false, true]) {
+    const ui = docked ? await mountPinned($, { bodyColumns: 30, scroll: { offset: 0, bodyRows: 150 } }) : await mount($, { bodyColumns: 30 })
+    const lines = await drawnLines(ui)
+    expect(lines.every((l: string) => cells(l) <= 30), 'width ' + docked).toBe(true)
+    // theme 9's head rows, not graph branch rows
+    expect(lines.some((l: string) => /^ {7}[├╰]─ 갈래0/.test(l)), 'heads ' + docked).toBe(true)
+    total = lines.length
+    await ui.unmount()
+  }
+  // docked: the rows add up to the lines drawn (the footer takes 4 here: the summary wraps in 30 columns)
+  const fit = await mountPinned($, { bodyColumns: 30, scroll: { offset: 0, bodyRows: total + 4 } })
+  expect(await markers(fit)).toEqual({ up: undefined, down: undefined })
+  await fit.unmount()
+  const tight = await mountPinned($, { bodyColumns: 30, scroll: { offset: 0, bodyRows: total + 3 } })
+  const m = await markers(tight)
+  expect(m.up !== undefined || m.down !== undefined).toBe(true)
+  await tight.unmount()
+  // two branches at 60: 7 + 6 cells of prefix stay under half the width
+  await cmd($, 'flow-clear')
+  await typed($, '두 갈래')
+  await recordSteps($, [sn('p', '1', 'p', 'x'), sn('q', '1', 'q', 'y'), sn('r', '1', 'r', 'x')])
+  const ui = await mount($)
+  expect((await drawnLines(ui)).some((l: string) => /^ {7}├─┼?─?╮? ?/.test(l) && l.includes('╮'))).toBe(true)
+  await ui.unmount()
+})
+
+test('X4 prompt.submit: a rewrite by the hooks beneath is what the prompt row shows', async ($, on) => {
+  on('prompt.submit', (_: any, e: any) => ({ text: e.text.replace('원문', '고친글'), context: e.context }))
+  await setup($, on)
+  await typed($, '원문 입니다')
+  const ui = await mount($)
+  const rows = (await promptButtons(ui)).map((b: any) => rowLines(b)[0] ?? '')
+  expect(rows).toHaveLength(1)
+  expect(rows[0]).toContain('고친글 입니다')
+  expect(rows[0]).not.toContain('원문')
+  await ui.unmount()
+})
+
+
+// ---- theme 10 (Metro): the lines of branch names through the whole session ----
+
+// The recorded session of the mock-up the map follows, one entry per event in time order:
+// [kind, id, HH:MM, branch, status] (p = a prompt, s = a step); the first 13 events are one screen of it.
+const METRO_LOG: [string, string, string, string?, string?][] = [
+  ['p', 'p1', '13:06'],
+  ['s', 's1', '13:11'],
+  ['s', 's2', '13:15'],
+  ['s', 's3', '14:14', '화면 구현'],
+  ['s', 's4', '14:18', '검토', 'blocked'],
+  ['s', 's5', '14:43', '화면 구현'],
+  ['s', 's6', '14:50', '검토'],
+  ['s', 's7', '15:01'],
+  ['p', 'p2', '15:08'],
+  ['s', 's8', '15:08'],
+  ['s', 's9', '15:08', undefined, 'decision'],
+  ['s', 's10', '15:08'],
+  ['p', 'p3', '15:22'],
+  ['s', 's11', '15:28', '화면 구현'],
+  ['s', 's12', '15:38', '화면 구현'],
+  ['s', 's13', '15:41', '검토'],
+  ['p', 'p4', '16:05'],
+  ['s', 's14', '16:06', '화면 구현'],
+  ['s', 's15', '16:21', '화면 구현'],
+  ['p', 'p5', '16:34'],
+]
+const metroOf = (log: [string, string, string, string?, string?][]) => {
+  const prompts: any[] = []
+  const steps: any[] = []
+  log.forEach(([kind, id, at, branch, status], i) => {
+    if (kind === 'p') prompts.push({ id, ts: i + 1, at, text: id })
+    else steps.push({ ...sn(id, at, id, branch, status), ts: i + 1 })
+  })
+
+  return metroModel(prompts, steps)
+}
+const metroAt = (k: number) => metroOf(METRO_LOG.slice(0, k))
+const gridText = (rows: any[][]) => rows.map(r => r.map(c => c.ch).join('').trimEnd())
+const ko = tr('ko')
+
+test('metro model: events in time order, prompt first on a tie, the lines in order of first appearance', () => {
+  const m = metroAt(20)
+  expect(m.events.map(e => e.id)).toEqual(METRO_LOG.map(l => l[1]))
+  expect(m.lanes).toEqual(['', '화면 구현', '검토'])
+  // the event each line starts at: the first prompt opens the line of its first step
+  expect(m.first).toEqual([0, 3, 4])
+  const tie = metroModel([{ id: 'p', ts: 5, at: '10:00', text: 'x' }], [sn('s0', '09:59', 'a'), { ...sn('s', '10:00', 'b'), ts: 5 }].map((n, i) => ({ ...n, ts: i === 0 ? 1 : 5 })))
+  expect(tie.events.map(e => e.id)).toEqual(['s0', 'p', 's'])
+})
+
+test('metro model: a prompt sits on every line of its steps that started before it, else on the line it opens', () => {
+  const lanes = (k: number) => metroAt(k).events.filter(e => e.prompt).map(e => e.lanes)
+  // p1 opens the line of its first step; p2 continues it; p3 has no step yet: no line
+  expect(lanes(13)).toEqual([[0], [0], []])
+  // p3 continues both of its lines, p4 one of them, p5 has no step
+  expect(lanes(20)).toEqual([[0], [0], [1, 2], [1], []])
+  // a prompt whose steps are all in a new line opens it: the line starts at the prompt
+  const open = metroOf([['p', 'a', '10:00'], ['s', 'x', '10:01'], ['p', 'b', '10:02'], ['s', 'y', '10:03', 'new']])
+  expect(open.events.map(e => e.lanes)).toEqual([[0], [0], [1], [1]])
+  expect(open.first).toEqual([0, 2])
+  // a prompt with steps in a started line and a new one is drawn on the started one only
+  const mixed = metroOf([['p', 'a', '10:00'], ['s', 'x', '10:01'], ['p', 'b', '10:02'], ['s', 'y', '10:03', 'new'], ['s', 'z', '10:04']])
+  expect(mixed.events[2]?.lanes).toEqual([0])
+  expect(mixed.first).toEqual([0, 3])
+})
+
+const MAP_ROWS: Record<number, string[]> = {
+  13: [
+    "         13:06                   15:08       15:22",
+    "                                               ❯",
+    "메인      ─❯──✓──✓─┬──┬─────────✓──❯──✓──?──✓────",
+    "화면 구현          ╰✓─┼───✓──────────────────────",
+    "검토                  ╰✗─────✓───────────────────",
+  ],
+  14: [
+    "         13:06                   15:08       15:22",
+    "",
+    "메인      ─❯──✓──✓─┬──┬─────────✓──❯──✓──?──✓───────",
+    "화면 구현          ╰✓─┼───✓────────────────────❯──✓─",
+    "검토                  ╰✗─────✓──────────────────────",
+  ],
+  19: [
+    "         13:06                   15:08       15:22       16:05",
+    "",
+    "메인      ─❯──✓──✓─┬──┬─────────✓──❯──✓──?──✓──────────────────────",
+    "화면 구현          ╰✓─┼───✓────────────────────❯──✓──✓─────❯──✓──✓─",
+    "검토                  ╰✗─────✓─────────────────❯────────✓──────────",
+  ],
+  20: [
+    "         13:06                   15:08       15:22       16:05    16:34",
+    "                                                                    ❯",
+    "메인      ─❯──✓──✓─┬──┬─────────✓──❯──✓──?──✓─────────────────────────",
+    "화면 구현          ╰✓─┼───✓────────────────────❯──✓──✓─────❯──✓──✓────",
+    "검토                  ╰✗─────✓─────────────────❯────────✓─────────────",
+  ],
+}
+
+test('metro grid: the five map rows of the mock-up, at 89 columns, at 13, 14, 19 and 20 events', () => {
+  for (const k of [13, 14, 19, 20]) expect(gridText(metroGrid(metroAt(k), 89, ko)), 'k=' + k).toEqual(MAP_ROWS[k])
+})
+
+test('metro grid: names in the line color and bold, forks ┬ ┼ ╰ in the new color, marks in their status color, a press on the 3 cells of a slot', () => {
+  const g = metroGrid(metroAt(13), 89, ko)
+  const col = (row: number, ch: string) => (g[row] as any[]).findIndex(c => c.ch === ch)
+  expect(g[2]?.[0]).toMatchObject({ ch: '메', color: '#7dcfff', bold: true })
+  expect(g[3]?.[0]).toMatchObject({ ch: '화', color: '#7aa2f7', bold: true })
+  expect(g[4]?.[0]).toMatchObject({ ch: '검', color: '#bb9af7', bold: true })
+  // 화면 구현 forks at event 3: slot 3 starts at 10 + 9 = 19; 검토 at event 4: 22
+  expect(col(2, '┬')).toBe(19)
+  expect(g[2]?.[19]).toMatchObject({ color: '#7aa2f7' })
+  expect(col(3, '╰')).toBe(19)
+  expect(g[3]?.[19]).toMatchObject({ color: '#7aa2f7' })
+  expect(g[2]?.[22]).toMatchObject({ ch: '┬', color: '#bb9af7' })
+  expect(g[3]?.[22]).toMatchObject({ ch: '┼', color: '#bb9af7' })
+  expect(g[4]?.[22]).toMatchObject({ ch: '╰', color: '#bb9af7' })
+  // the prompt mark in the claude color, the failed step red; each press covers its whole slot
+  expect(g[2]?.[11]).toMatchObject({ ch: '❯', color: 'claude', bold: true })
+  expect(g[4]?.[23]).toMatchObject({ ch: '✗', color: 'error', bold: true })
+  expect([22, 23, 24].map(c => g[4]?.[c]?.key)).toEqual(Array(3).fill('metro:s4:2'))
+  expect(g[4]?.[25]?.key).toBeUndefined()
+  // the prompt waiting for its first step is on the row above the lines, its time on the row above that
+  expect(g[1]?.[47]).toMatchObject({ ch: '❯', key: 'metro:p3:-1' })
+  expect(g[0]?.[45]).toMatchObject({ ch: '1', color: 'inactive' })
+  // no branch is named by the language
+  expect(gridText(metroGrid(metroAt(13), 89, tr('en')))[2]?.startsWith('Main      ─❯')).toBe(true)
+})
+
+test('metro grid: a prompt on lines that are not next to each other joins them with ┼', () => {
+  const m = metroOf([
+    ['p', 'p0', '10:00'],
+    ['s', 'a', '10:01'],
+    ['s', 'b', '10:02', 'x'],
+    ['s', 'c', '10:03', 'y'],
+    ['p', 'p1', '10:04'],
+    ['s', 'a2', '10:05'],
+    ['s', 'c2', '10:06', 'y'],
+  ])
+  expect(m.events[4]?.lanes).toEqual([0, 2])
+  const g = metroGrid(m, 89, ko)
+  // slot 4 starts at 5 + 12 = 17, its mark at 18
+  expect(g[2]?.[18]).toMatchObject({ ch: '❯', color: 'claude' })
+  expect(g[3]?.[18]).toMatchObject({ ch: '┼', color: 'claude' })
+  expect(g[4]?.[18]).toMatchObject({ ch: '❯', color: 'claude' })
+  expect(g[3]?.[18]?.key).toBeUndefined()
+  expect(g[4]?.[18]?.key).toBe('metro:p1:2')
+})
+
+test('metro grid: a time that touches the one before is left out; only prompts: the time row and the unassigned row', () => {
+  const g = metroGrid(metroOf([['p', 'a', '13:06'], ['p', 'b', '13:09'], ['p', 'c', '13:12']]), 89, ko)
+  expect(gridText(g)).toEqual(['13:06 13:12', '  ❯  ❯  ❯'])
+  expect(g.length).toBe(2)
+  expect(g[1]?.map(c => c.key).filter(Boolean).length).toBe(9)
+})
+
+test('metro grid: more events than slots keep the newest ones, ┄┄┄ in the first slot of the lines that started before, no row wider than the pane', () => {
+  const m = metroOf([['p', 'p', '10:00'], ['s', 'a', '10:01'], ['s', 'b', '10:02', 'x'], ['s', 'c', '10:03'], ['s', 'd', '10:04', 'x'], ['s', 'e', '10:05', 'y']])
+  const g = metroGrid(m, 15, ko)
+  // lead 5, 3 slots: ┄┄┄, then d and e; y starts at e and forks there
+  expect(gridText(g)).toEqual([
+    '',
+    '',
+    '메인 ┄┄┄───┬──',
+    'x    ┄┄┄─✓─┼──',
+    'y          ╰✓─',
+  ])
+  for (const r of g) expect(cells(r.map(c => c.ch).join('')), 'row').toBeLessThanOrEqual(15)
+  // one slot only: nothing of the events, just the ┄┄┄
+  expect(gridText(metroGrid(m, 8, ko))[2]).toBe('메인 ┄┄┄')
+  for (const w of [5, 13, 30, 60, 89]) for (const r of metroGrid(metroAt(20), w, ko)) expect(cells(r.map(c => c.ch).join('')), 'width ' + w).toBeLessThanOrEqual(Math.max(w, 5))
+})
+
+test('theme 10 draws the map and the list: a press on a mark opens its step or prompt, back returns', async ($, on) => {
+  passPrompt(on)
+  await setup($, on, { theme: 10 })
+  await typed($, PROMPT_TEXT)
+  await recordSteps($, BRANCHED)
+  for (const docked of [false, true]) {
+    const ui = docked ? await mountPinned($, { scroll: { offset: 0, bodyRows: 150 } }) : await mount($)
+    const keys: string[] = (await ui.findAll({ type: 'Button' })).map((b: any) => b.key as string)
+    const promptKey = keys.find(k => k.startsWith('metro:prompt:')) as string
+    expect(promptKey.endsWith(':0')).toBe(true)
+    // the marks of the map, then the list rows (their own keys, none shared with the map)
+    // row by row: the line without a branch (its prompt first), then 화면 구현, then 문서 갱신
+    expect(keys.filter(k => k.startsWith('metro:'))).toEqual([
+      promptKey, 'metro:s1:0', 'metro:s2:0', 'metro:s7:0', 'metro:s3:1', 'metro:s5:1', 'metro:s4:2', 'metro:s6:2',
+    ])
+    // the list: the prompt row first, then the steps
+    const listKeys = keys.filter(k => !k.startsWith('metro:'))
+    expect(listKeys[0]?.startsWith('prompt:')).toBe(true)
+    expect(listKeys.slice(1)).toEqual(['s1', 's2', 's3', 's4', 's5', 's6', 's7'])
+    expect(new Set(keys).size).toBe(keys.length)
+    // a list row: glyph, time, title, tag, then the branch name at the right edge (60 cells)
+    const failed = rowLines(await ui.find({ type: 'Button', key: 's6' }))[0] as string
+    expect(failed).toMatch(/^ ✗ \d\d:\d\d 가이드 영상 갱신 {2}중단 +문서 갱신$/)
+    expect(cells(failed)).toBe(60)
+    // the list row ends with the branch name in its color, bold
+    const names = await ui.findAll({ type: 'Text', text: '화면 구현' })
+    expect(names.some((x: any) => x.props.color === '#7aa2f7' && x.props.weight === 'bold')).toBe(true)
+    await ui.press({ key: 'metro:s3:1' })
+    expect(await ui.find({ type: 'Button', key: 'back' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '화면 구현' })).toBeDefined()
+    await ui.press({ key: 'back' })
+    expect(await ui.find({ type: 'Button', key: 'metro:s3:1' })).toBeDefined()
+    await ui.press({ key: promptKey })
+    expect(await ui.find({ type: 'Text', text: PROMPT_TEXT })).toBeDefined()
+    await ui.press({ key: 'back' })
+    await ui.press({ key: 's6' })
+    expect(await ui.find({ type: 'Text', text: /^원인$/ })).toBeDefined()
+    await ui.press({ key: 'back' })
+    await ui.unmount()
+  }
+})
+
+test('theme 10 list: a row never passes the pane width, and its badge never touches the branch name, at any width from 23', async ($, on) => {
+  passPrompt(on)
+  await setup($, on, { theme: 10 })
+  await typed($, '프롬프트')
+  tick()
+  await step($, 'd1', { ...DECISION, title: '아주 긴 한글 제목으로 쓴 배포 방식 결정', branch: '결정 복구' })
+  tick()
+  await step($, 'd2', { title: '아주 긴 한글 제목으로 쓴 완료한 단계', status: 'done', branch: '결정 복구' })
+  for (const width of [23, 30, 31, 32, 40, 89]) {
+    const ui = await mount($, { bodyColumns: width })
+    const all = (await ui.findAll({ type: 'Button' })).filter((b: any) => !String(b.key).startsWith('metro:'))
+    const rows = all.filter((b: any) => !String(b.key).startsWith('prompt:'))
+    expect(rows.length, 'width ' + width).toBe(2)
+    expect(all.length, 'width ' + width).toBe(3)
+    for (const b of all) for (const line of rowLines(b)) expect(cells(line), 'width ' + width).toBeLessThanOrEqual(width)
+    if (width === 32) {
+      const first = rowLines(rows.find((b: any) => b.key === 'd1'))[0] as string
+      // the badge's own padding space, then a gap, then the name (cut to …)
+      expect(first).toMatch(/필요 {2,}\S+$/)
+    }
+    await ui.unmount()
+  }
+})
+
+test('theme 10 list: the failed steps of earlier prompts, then every step of the latest prompt; no step: only the unassigned row; none at all: the empty text', async ($, on) => {
+  passPrompt(on)
+  await setup($, on, { theme: 10 })
+  await typed($, '첫 프롬프트')
+  tick()
+  await step($, 'a', { title: '가 단계', status: 'done' })
+  tick()
+  await blocked($, 'b', { title: '나 단계' })
+  tick()
+  await typed($, '둘째 프롬프트')
+  tick()
+  await step($, 'c', { title: '다 단계', status: 'done' })
+  tick()
+  await step($, 'd', { title: '라 단계', status: 'done', branch: '후속' })
+  let ui = await mount($)
+  let keys: string[] = (await ui.findAll({ type: 'Button' })).map((b: any) => b.key as string)
+  const listKeys = keys.filter(k => !k.startsWith('metro:'))
+  expect(listKeys.map(k => (k.startsWith('prompt:') ? 'p' : k))).toEqual(['p', 'b', 'p', 'c', 'd'])
+  // the fields of the failed step follow its row with no blank row between
+  expect(await ui.find({ type: 'Text', text: /원인: 계정 없음/ })).toBeDefined()
+  await ui.unmount()
+  // a prompt that has no step yet: the map shows it on the unassigned row
+  await typed($, '셋째 프롬프트')
+  ui = await mount($)
+  keys = (await ui.findAll({ type: 'Button' })).map((b: any) => b.key as string)
+  expect(keys.filter(k => k.endsWith(':-1')).length).toBe(1)
+  await ui.unmount()
+  await cmd($, 'flow-clear')
+  await typed($, '혼자 있는 프롬프트')
+  ui = await mount($)
+  keys = (await ui.findAll({ type: 'Button' })).map((b: any) => b.key as string)
+  // the mark on the map, then the prompt row under it
+  expect(keys.length).toBe(2)
+  expect(keys[0]?.endsWith(':-1')).toBe(true)
+  expect(keys[1]?.startsWith('prompt:')).toBe(true)
+  expect(rowLines(await ui.find({ type: 'Button', key: keys[1] as string }))[0]).toMatch(/^ ❯ \d\d:\d\d 혼자 있는 프롬프트 *$/)
+  await ui.press({ key: keys[1] as string })
+  expect(await ui.find({ type: 'Text', text: '혼자 있는 프롬프트' })).toBeDefined()
+  await ui.press({ key: 'back' })
+  await ui.press({ key: keys[0] as string })
+  expect(await ui.find({ type: 'Button', key: 'back' })).toBeDefined()
+  await ui.press({ key: 'back' })
+  await ui.unmount()
+  await cmd($, 'flow-clear')
+  ui = await mount($)
+  expect(await ui.find({ type: 'Text', text: /아직 기록한 단계가 없습니다/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('theme 10 list: every prompt is a row, the steps of its group follow it, a long prompt is cut with …, a press opens it', async ($, on) => {
+  passPrompt(on)
+  await setup($, on, { theme: 10 })
+  const long = '가'.repeat(120)
+  await typed($, '첫째 프롬프트')
+  tick()
+  await step($, 'a1', { title: '끝낸 단계', status: 'done' })
+  tick()
+  await step($, 'a2', { ...DECISION, title: '정할 단계' })
+  tick()
+  await typed($, long)
+  tick()
+  await typed($, '셋째 프롬프트')
+  tick()
+  await step($, 'c1', { title: '셋째 단계 하나', status: 'done' })
+  tick()
+  await step($, 'c2', { title: '셋째 단계 둘', status: 'done' })
+  for (const width of [23, 40, 89]) {
+    const ui = await mount($, { bodyColumns: width })
+    const keys: string[] = (await ui.findAll({ type: 'Button' })).map((b: any) => b.key as string).filter((k: string) => !k.startsWith('metro:'))
+    expect(keys.map(k => (k.startsWith('prompt:') ? 'p' : k)), 'width ' + width).toEqual(['p', 'a2', 'p', 'p', 'c1', 'c2'])
+    for (const k of keys.filter(k => k.startsWith('prompt:'))) {
+      for (const line of rowLines(await ui.find({ type: 'Button', key: k }))) expect(cells(line), 'width ' + width).toBeLessThanOrEqual(width)
+    }
+    if (width === 40) {
+      const first = rowLines(await ui.find({ type: 'Button', key: keys[0] as string }))
+      expect(first[0]).toMatch(/^ ❯ \d\d:\d\d 첫째 프롬프트 *$/)
+      const cut = rowLines(await ui.find({ type: 'Button', key: keys[2] as string }))
+      expect(cut.length).toBe(2)
+      expect(cut[0]).toMatch(/^ ❯ \d\d:\d\d 가+ *$/)
+      expect(cut[1]).toMatch(/^ {9}가+… *$/)
+      expect(cut.every(l => cells(l) === 40)).toBe(true)
+      await ui.press({ key: keys[0] as string })
+      expect(await ui.find({ type: 'Text', text: '첫째 프롬프트' })).toBeDefined()
+      await ui.press({ key: 'back' })
+      expect(await ui.find({ type: 'Button', key: 'a2' })).toBeDefined()
+    }
+    await ui.unmount()
+  }
+})
+
+test('theme 10 docked: pins the map and its blank row when height fits, scrolls only the list, and keeps scroll on focus/detail', async ($, on) => {
+  passPrompt(on)
+  on('ui.focus', { plugin: '*' }, () => ({}))
+  await setup($, on, { theme: 10 })
+  await typed($, PROMPT_TEXT)
+  await recordSteps($, BRANCHED)
+  for (let i = 1; i <= 6; i++) await step($, `m${i}`, { title: `후속 단계 ${i}`, status: 'done' })
+  // 3 lanes (no branch, 화면 구현, 문서 갱신) -> pinned height = 2 + 3 + 1 = 6; bodyRows 20 - footer 3 = 17, 6 * 2 <= 17
+  const ui = await mountPinned($)
+  let kids = (await ui.findAll({}))[0].children as any[]
+  expect(kids).toHaveLength(5)
+  expect(kids[0].props.height).toBe(6)
+  expect(kids[1].props.height).toBe(11)
+  // follows the end (offset > 0): map stays pinned, window holds only list rows
+  expect((await markers(ui)).up).toMatch(/^↑ \d+$/)
+  expect(JSON.stringify(kids[0])).toContain('metro:s3:1')
+  expect(JSON.stringify(noStops(kids[1]))).not.toContain('metro:')
+  expect(await ui.find({ type: 'Button', key: 'm6' })).toBeDefined()
+  // scroll up: map still pinned, window still holds only list rows
+  await scrollBy($, -5)
+  const mid = await markers(ui)
+  expect(mid.up).toMatch(/^↑ \d+$/)
+  expect(mid.down).toMatch(/^↓ \d+$/)
+  kids = (await ui.findAll({}))[0].children as any[]
+  expect(JSON.stringify(kids[0])).toContain('metro:s3:1')
+  expect(JSON.stringify(noStops(kids[1]))).not.toContain('metro:')
+  // focusing a Button in the pinned map does not move the window
+  expect(await focusOn($, 'metro:s3:1')).toEqual({})
+  expect(await markers(ui)).toEqual(mid)
+  // pressing a mark on the pinned map opens detail, back returns with the window intact
+  await ui.press({ key: 'metro:s3:1' })
+  expect(await ui.find({ type: 'Button', key: 'back' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '화면 구현' })).toBeDefined()
+  await ui.press({ key: 'back' })
+  expect(await markers(ui)).toEqual(mid)
+  expect(await ui.find({ type: 'Button', key: 'metro:s3:1' })).toBeDefined()
+  await ui.unmount()
+
+  // prompt only (no steps): 0 lanes -> pinned height = 2 + 0 + 1 = 3
+  await cmd($, 'flow-clear')
+  await typed($, '프롬프트만')
+  const pOnly = await mountPinned($)
+  const pKids = (await pOnly.findAll({}))[0].children as any[]
+  expect(pKids).toHaveLength(5)
+  expect(pKids[0].props.height).toBe(3)
+  expect(JSON.stringify(pKids[0])).toContain('metro:prompt:')
+  expect(JSON.stringify(noStops(pKids[1]))).not.toContain('metro:')
+  await pOnly.unmount()
+
+  // steps only (no prompts, UNITS[10]): 2 lanes -> pinned height = 2 + 2 + 1 = 5
+  await cmd($, 'flow-clear')
+  await step($, 'u1', { title: '메인 단계', status: 'done' })
+  await step($, 'u2', { title: '갈래 단계', status: 'done', branch: '갈래' })
+  const sOnly = await mountPinned($)
+  const sKids = (await sOnly.findAll({}))[0].children as any[]
+  expect(sKids).toHaveLength(5)
+  expect(sKids[0].props.height).toBe(5)
+  expect(JSON.stringify(sKids[0])).toContain('metro:u2:1')
+  expect(JSON.stringify(noStops(sKids[1]))).not.toContain('metro:')
+  await sOnly.unmount()
+})
+
+test('theme 10 docked: unpins the map when its rows exceed half of rows above the footer, and undocked stays unchanged', async ($, on) => {
+  passPrompt(on)
+  await setup($, on, { theme: 10 })
+  await typed($, PROMPT_TEXT)
+  await recordSteps($, BRANCHED)
+  for (let i = 1; i <= 10; i++) await step($, `t${i}`, { title: `추가 ${i}`, status: 'done' })
+  // 3 lanes -> 6 rows to pin, footer 3 rows: fits at bodyRows 15 (6 * 2 <= 15 - 3), unpins at bodyRows 14 (6 * 2 > 14 - 3)
+  const fit = await mountPinned($, { scroll: { offset: 0, bodyRows: 15 } })
+  const fitKids = (await fit.findAll({}))[0].children as any[]
+  expect(fitKids).toHaveLength(5)
+  expect(fitKids[0].props.height).toBe(6)
+  expect(fitKids[1].props.height).toBe(6)
+  expect(JSON.stringify(fitKids[0])).toContain('metro:s3:1')
+  await fit.unmount()
+
+  const tight = await mountPinned($, { scroll: { offset: 0, bodyRows: 14 } })
+  let tightKids = (await tight.findAll({}))[0].children as any[]
+  // no pinned box: window, summary, rule, input
+  expect(tightKids).toHaveLength(4)
+  // following the end scrolled the map out of the window
+  expect(JSON.stringify(noStops(tightKids[0]))).not.toContain('metro:')
+  await scrollBy($, -100)
+  tightKids = (await tight.findAll({}))[0].children as any[]
+  expect(JSON.stringify(noStops(tightKids[0]))).toContain('metro:s3:1')
+  await tight.unmount()
+
+  // undocked: one scrolling body, no pinned split, no scroll markers
+  const undocked = await mount($)
+  const root = (await undocked.findAll({}))[0]
+  expect(root?.props.height).toBeUndefined()
+  expect(await undocked.find({ type: 'Button', key: 'metro:s3:1' })).toBeDefined()
+  expect(await undocked.find({ type: 'Button', key: 't10' })).toBeDefined()
+  expect(await markers(undocked)).toEqual({ up: undefined, down: undefined })
+  await undocked.unmount()
+})
+
+test('theme 10 docked: opening the theme picker unpins the map to fit bodyRows, and closing it pins again', async ($, on) => {
+  await setup($, on, { theme: 10 })
+  await step($, 'u1', { title: '메인 단계', status: 'done' })
+  await step($, 'u2', { title: '갈래 단계', status: 'done', branch: '갈래' })
+  // 2 lanes -> 5 rows to pin; bodyRows 22: closed footer 3 -> 5 * 2 <= 19 (pinned), open footer 14 -> 5 * 2 > 8 (unpinned)
+  const bodyRows = 22
+  const ui = await mountPinned($, { scroll: { offset: 0, bodyRows } })
+  let kids = (await ui.findAll({}))[0].children as any[]
+  expect(kids).toHaveLength(5)
+  expect(kids[0].props.height).toBe(5)
+  expect(kids[1].props.height).toBe(14)
+  expect(JSON.stringify(kids[0])).toContain('metro:u2:1')
+  expect(JSON.stringify(noStops(kids[1]))).not.toContain('metro:')
+
+  await cmd($, 'flow-theme')
+  kids = (await ui.findAll({}))[0].children as any[]
+  // no pinned box: window, summary, picker, rule, input
+  expect(kids).toHaveLength(5)
+  expect(kids[0].props.overflow).toBe('hidden')
+  expect(JSON.stringify(noStops(kids[0]))).toContain('metro:u2:1')
+  const sel = await ui.find({ type: 'Select', key: 'theme-picker' })
+  expect(sel).toBeDefined()
+  const pinnedRows = 0
+  const regionRows = Number(kids[0].props.height)
+  const footerRows = Number(kids[1].props.height) + (1 + sel.props.options.length + 1) + 1 + Number(kids[4].props.height)
+  expect(pinnedRows + regionRows + footerRows).toBeLessThanOrEqual(bodyRows)
+
+  await ui.press({ key: 'theme-close' })
+  expect(await ui.find({ type: 'Select', key: 'theme-picker' })).toBeUndefined()
+  kids = (await ui.findAll({}))[0].children as any[]
+  expect(kids).toHaveLength(5)
+  expect(kids[0].props.height).toBe(5)
+  expect(kids[1].props.height).toBe(14)
+  expect(JSON.stringify(kids[0])).toContain('metro:u2:1')
+  expect(JSON.stringify(noStops(kids[1]))).not.toContain('metro:')
+  await ui.unmount()
+})
+
+test('/flow-theme 10 sets and saves the theme; the hint and the picker list it', async ($, on) => {
+  await setup($, on)
+  expect(hints['flow-theme']).toBe('[1|2|3|4|5|7|8|9|10]')
+  const r = await cmd($, 'flow-theme', '10')
+  expect(r.text).toContain('테마를 10번(Metro)')
+  await cmd($, 'flow-theme')
+  const ui = await mount($)
+  const sel = await ui.find({ type: 'Select', key: 'theme-picker' })
+  expect(sel.props.options.map((o: any) => o.value)).toContain('10')
+  await ui.unmount()
+})
+
+test('prompt.submit: the reminder tells to reuse a branch name for the whole session and lists the names so far, newest first, at most 12', async ($, on) => {
+  const seen: string[][] = []
+  on('prompt.submit', (_: any, e: any) => {
+    seen.push(e.context)
+
+    return { text: e.text, context: e.context }
+  })
+  await setup($, on)
+  const last = () => (seen[seen.length - 1] ?? []).slice(-1)[0] as string
+  await typed($, '첫')
+  expect(last()).toContain('A branch name stays for the whole session: when a later prompt continues the work of an earlier branch, use exactly the same branch name again.')
+  expect(last()).not.toContain('Branch names so far')
+  for (let i = 1; i <= 14; i++) await step($, 'n' + i, { title: 't' + i, status: 'done', branch: 'b' + i })
+  await step($, 'again', { title: 'again', status: 'done', branch: 'b3' })
+  await step($, 'plain', { title: 'plain', status: 'done' })
+  await typed($, '둘째')
+  expect(last()).toContain(' Branch names so far: "b3", "b14", "b13", "b12", "b11", "b10", "b9", "b8", "b7", "b6", "b5", "b4".')
+  expect(last().split('Branch names so far')[1]?.match(/"b\d+"/g)?.length).toBe(12)
+  // a command gets no reminder
+  await typed($, '/flow', { command: { name: 'flow', args: '' }, context: ['keep'] })
+  expect(last()).toBe('keep')
+})
+
+test('the tool description reuses the branch name: at most 4096 characters, no longer the line-under-the-prompt phrase', async ($, on) => {
+  await setup($, on)
+  const described = registered.step ?? ''
+  expect(described.length).toBeLessThanOrEqual(4096)
+  expect(described).toContain('reuse the exact same name when a later prompt continues that work')
+  expect(described).not.toContain("its own line under the user's prompt")
+})
+
+const finishTurn = ($: any, turnId: string, answer = '') =>
+  $.turn.complete({ turnId, answer, durationMs: 100, isAborted: false, reason: 'answer' })
+
+const waitMs = (ms: number) => {
+  const t = Date.now()
+  while (Date.now() - t <= ms) {}
+}
+
+test('prompt.submit dedup: same text right after the turn it was typed over is recorded once, and a repeat after that is recorded', async ($, on) => {
+  passPrompt(on)
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
+  await setup($, on)
+
+  // (1) typed over T -> turn.complete(T) -> same text within 2s -> 1 prompt
+  await typed($, '같은 요청', { turnId: 'T1' })
+  const res = await finishTurn($, 'T1', '완료')
+  expect(res.text).toBe('완료')
+  tick()
+  await typed($, '같은 요청')
+  let ui = await mount($)
+  expect(await promptButtons(ui)).toHaveLength(1)
+  await ui.unmount()
+
+  // (5) after (1), the same text sent again -> 2 prompts
+  tick()
+  await typed($, '같은 요청')
+  ui = await mount($)
+  expect(await promptButtons(ui)).toHaveLength(2)
+  await ui.unmount()
+})
+
+test('prompt.submit dedup: same text after 2s window is recorded again', async ($, on) => {
+  passPrompt(on)
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
+  await setup($, on)
+
+  // (2) typed over T -> turn.complete(T) -> after >2s -> 2 prompts
+  await typed($, '시간 지난 요청', { turnId: 'T2' })
+  await finishTurn($, 'T2')
+  waitMs(2050)
+  await typed($, '시간 지난 요청')
+  const ui = await mount($)
+  expect(await promptButtons(ui)).toHaveLength(2)
+  await ui.unmount()
+})
+
+test('prompt.submit dedup: different text or a different finished turn is still recorded', async ($, on) => {
+  passPrompt(on)
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
+  await setup($, on)
+
+  // (3) different text -> 2 prompts
+  await typed($, '첫 글', { turnId: 'T3' })
+  await finishTurn($, 'T3')
+  tick()
+  await typed($, '다른 글')
+  let ui = await mount($)
+  expect(await promptButtons(ui)).toHaveLength(2)
+  await ui.unmount()
+
+  // (4) last finished turn is not T -> 2 prompts
+  await cmd($, 'flow-clear')
+  await typed($, '턴 다른 요청', { turnId: 'T4' })
+  await finishTurn($, 'T5')
+  tick()
+  await typed($, '턴 다른 요청')
+  ui = await mount($)
+  expect(await promptButtons(ui)).toHaveLength(2)
   await ui.unmount()
 })

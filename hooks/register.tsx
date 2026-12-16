@@ -1,22 +1,26 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, Register } from 'claude-code'
 
-import type { BtwEntry, StepAttempt, StepNode, StepOption, StepStatus, ViewWindow } from '../types'
+import type { BtwEntry, PromptNode, StepAttempt, StepNode, StepOption, StepStatus, ViewWindow } from '../types'
 import { type Strings, toLocale, tr } from './i18n'
 import {
   type Ctx,
   cut,
   detail,
+  groupSteps,
   hhmm,
   isFailure,
   isKept,
   isOpen,
   letter,
   norm,
+  promptDetail,
+  promptLines,
   STATUS,
   THEME_IDS,
   type Unit,
   UNITS,
+  withPrompts,
   word,
   wrapRows,
 } from './themes'
@@ -27,6 +31,10 @@ const TOOL_DECIDED = 'mcp__step-flow__decided'
 const TOOL_RESOLVE = 'mcp__step-flow__resolve'
 const nodes = atom({ plugin: 'step-flow', key: 'nodes' } as const, [], {
   shape: 'nodes-2',
+})
+// What the user typed, newest last: the roots the steps hang under in the list views.
+const prompts = atom({ plugin: 'step-flow', key: 'prompts' } as const, [], {
+  shape: 'prompts-1',
 })
 const theme = atom({ plugin: 'step-flow', key: 'theme' } as const, 7)
 const selected = atom({ plugin: 'step-flow', key: 'selected' } as const, '')
@@ -42,14 +50,27 @@ const deciding = atom({ plugin: 'step-flow', key: 'deciding' } as const, [])
 // Docked pane: the window over the list view and over the detail view, and whether each keeps to its end.
 const listView = atom({ plugin: 'step-flow', key: 'listView' } as const, { offset: 0, follow: true })
 const detailView = atom({ plugin: 'step-flow', key: 'detailView' } as const, { offset: 0, follow: false })
+const lastTurn = atom({ plugin: 'step-flow', key: 'lastTurn' } as const, { turnId: '', at: 0 })
 
 const DESCRIPTION =
-  "Record one finished unit of work as a node in the step-flow side pane. The user reads this pane when they come back to see what happened while they were away, so call it once each time a meaningful step ends (a stage of the task, not every tool call), in order. status: 'done' = it worked the first time; 'resolved' = it failed, then you fixed it in the same step; 'deferred' = it failed, is not fixed, and does NOT block the goal or the remaining work; 'blocked' = it failed, is not fixed, and blocks the goal or the work that depends on it; 'decision' = a choice only the user should make (an approach, a trade-off, anything you should not decide alone). If you got past a problem another way, that is 'resolved' with fix = the other way; if you could not get past it, it is 'deferred' or 'blocked': ask whether it blocks the goal or the remaining work. cause = the problem and why it happened (required unless done); for blocked also what it would take to get past it (what the user must do), in one or two sentences; for decision, what must be decided and why. attempts = each thing you tried, every one WITH the reason you tried it ({ action, reason }); required for resolved, optional for deferred and blocked. fix = what finally made it pass (required for resolved; not allowed for deferred and blocked: when you fix one later, call mcp__step-flow__resolve with its id and the fix). okReason = required for deferred: why moving on is safe, what does not depend on it, when you will come back. notDone = required for blocked: each piece of work you could not do because of it, one short item each. On blocked, stop the work that depends on it and continue only independent work; if nothing independent is left, end the turn and say what is needed. For deferred and blocked give options (at least 2, each { option, note }) whenever there is more than one way to continue, for example { option: 'Retry after X', note: 'the user provides X, then retry' } and { option: 'Skip it', note: 'continue without it' }; the user picks in the pane. Do not put A/B letters or numbers in option: the pane adds them. For decision give options (at least 2, each { option, note }: a short label, and what choosing it means or its trade-off) and interim (what you do meanwhile) instead of attempts and fix. Whenever the user must choose, record a decision step, then keep working on what does not depend on it; do this also before you end a turn with a question to the user. The user chooses by pressing a button in the pane, which sends a prompt from the step-flow plugin starting with \"결정 (\", \"Decision (\", \"진행 (\" or \"Go ahead (\": that is the user's own choice and is already recorded, so continue with it without asking again and without calling mcp__step-flow__decided; but a choice on an old step may be stale, so check that it still applies to the current state before you change anything, and never undo later work without asking the user first; if you refuse a pane choice, reopen it by calling mcp__step-flow__decided with that step's id and choice 0, then tell the user. Before you tell the user the task is finished, or end a long run, name every open item in your message: decisions still pending, choices still open on failures, and blocked steps with the work each one held up. detail = longer notes shown when the user opens the step: give a fuller detail on every non-trivial step (what you checked, files, commands, numbers). A call missing a required field is denied with the field names: call again with them. Keep title under 40 characters. Write title, cause, attempts, fix, okReason, notDone, options, interim and detail in the language the user writes in."
+  "Record one finished unit of work as a node in the step-flow side pane. The user reads this pane when they come back to see what happened while they were away, so call it once each time a meaningful step ends (a stage of the task, not every tool call), in order. status: 'done' = it worked the first time; 'resolved' = it failed, then you fixed it in the same step; 'deferred' = it failed, is not fixed, and does NOT block the goal or the remaining work; 'blocked' = it failed, is not fixed, and blocks the goal or the work that depends on it; 'decision' = a choice only the user should make (an approach, a trade-off, anything you should not decide alone). If you got past a problem another way, that is 'resolved' with fix = the other way; if you could not get past it, it is 'deferred' or 'blocked': ask whether it blocks the goal or the remaining work. cause = the problem and why it happened (required unless done); for blocked also what it would take to get past it (what the user must do), in one or two sentences; for decision, what must be decided and why. attempts = each thing you tried, every one WITH the reason you tried it ({ action, reason }); required for resolved, optional for deferred and blocked. fix = what finally made it pass (required for resolved; not allowed for deferred and blocked: when you fix one later, call mcp__step-flow__resolve with its id and the fix). okReason = required for deferred: why moving on is safe, what does not depend on it, when you will come back. notDone = required for blocked: each piece of work you could not do because of it, one short item each. On blocked, stop the work that depends on it and continue only independent work; if nothing independent is left, end the turn and say what is needed. For deferred and blocked give options (at least 2, each { option, note }) whenever there is more than one way to continue, for example { option: 'Retry after X', note: 'the user provides X, then retry' } and { option: 'Skip it', note: 'continue without it' }; the user picks in the pane. Do not put A/B letters or numbers in option: the pane adds them. For decision give options (at least 2, each { option, note }: a short label, and what choosing it means or its trade-off) and interim (what you do meanwhile) instead of attempts and fix. Whenever the user must choose, record a decision step, then keep working on what does not depend on it; do this also before you end a turn with a question to the user. The user chooses by pressing a button in the pane, which sends a prompt from the step-flow plugin starting with \"결정 (\", \"Decision (\", \"진행 (\" or \"Go ahead (\": that is the user's own choice and is already recorded, so continue with it without asking again and without calling mcp__step-flow__decided; but a choice on an old step may be stale, so check that it still applies to the current state before you change anything, and never undo later work without asking the user first; if you refuse a pane choice, reopen it by calling mcp__step-flow__decided with that step's id and choice 0, then tell the user. Before you tell the user the task is finished, or end a long run, name every open item in your message: decisions still pending, choices still open on failures, and blocked steps with the work each one held up. branch = when the work for one prompt splits into two or more independent lines of work (parallel subagents, separate tasks you switch between), give every step of one line the same short branch name (under 20 characters) and leave branch out on the main line; reuse the exact same name when a later prompt continues that work. detail = longer notes shown when the user opens the step: give a fuller detail on every non-trivial step (what you checked, files, commands, numbers). A call missing a required field is denied with the field names: call again with them. Keep title under 40 characters. Write title, cause, attempts, fix, okReason, notDone, options, interim, detail and branch in the language the user writes in."
 
 const REMINDER =
-  "A step-flow side pane shows the user what happened while they were away. Each time a meaningful step of a task ends, call mcp__step-flow__step, as it finishes and not all at the end. status: 'done' = it worked the first time; 'resolved' = it failed, then you fixed it in the same step; 'deferred' = it failed, is not fixed, and does not block the goal or the remaining work (give okReason: why moving on is safe); 'blocked' = it failed, is not fixed, and blocks the goal or the work that depends on it (give notDone: each piece of work you could not do because of it, one short item each, and say in cause what it would take to get past it); 'decision' = a choice only the user should make. Got past a problem another way = resolved with fix = the other way; could not get past it = deferred or blocked. For anything but done give cause (the problem and why). For resolved also give attempts (each thing you tried WITH the reason you tried it) and fix. When you fix a deferred or blocked step later, call mcp__step-flow__resolve with its id and the fix. On blocked, stop the work that depends on it and continue only independent work; if nothing independent is left, end the turn and say what is needed; give options (at least 2 of { option, note }, no A/B letters or numbers in option: the pane adds them) on deferred or blocked whenever there is more than one way to continue. Whenever the user must choose (an approach, a trade-off, anything you should not decide alone), record a decision step (cause = what must be decided and why, options = at least 2 of { option, note }, interim = what you do meanwhile), then keep working on what does not depend on it; do this also before you end a turn with a question to the user. The user chooses by pressing a button in the pane, which sends a prompt from the step-flow plugin starting with \"결정 (\", \"Decision (\", \"진행 (\" or \"Go ahead (\": that is the user's own choice and is already recorded, so continue with it without asking again and without calling mcp__step-flow__decided; but a choice on an old step may be stale, so check that it still applies to the current state before you change anything, and never undo later work without asking the user first; if you refuse a pane choice, reopen it by calling mcp__step-flow__decided with that step's id and choice 0, then tell the user. If the user answers in chat instead, call mcp__step-flow__decided with the step id and the chosen option number. Before you tell the user the task is finished, or end a long run, name every open item in your message: decisions still pending, choices still open on failures, and blocked steps with the work each one held up. detail is longer notes (what you checked, numbers, file paths, commands) the user sees when they open the step: give a fuller detail on every non-trivial step. Keep title under 40 characters and write in the user's language."
+  "A step-flow side pane shows the user what happened while they were away. Each time a meaningful step of a task ends, call mcp__step-flow__step, as it finishes and not all at the end. status: 'done' = it worked the first time; 'resolved' = it failed, then you fixed it in the same step; 'deferred' = it failed, is not fixed, and does not block the goal or the remaining work (give okReason: why moving on is safe); 'blocked' = it failed, is not fixed, and blocks the goal or the work that depends on it (give notDone: each piece of work you could not do because of it, one short item each, and say in cause what it would take to get past it); 'decision' = a choice only the user should make. Got past a problem another way = resolved with fix = the other way; could not get past it = deferred or blocked. For anything but done give cause (the problem and why). For resolved also give attempts (each thing you tried WITH the reason you tried it) and fix. When you fix a deferred or blocked step later, call mcp__step-flow__resolve with its id and the fix. On blocked, stop the work that depends on it and continue only independent work; if nothing independent is left, end the turn and say what is needed; give options (at least 2 of { option, note }, no A/B letters or numbers in option: the pane adds them) on deferred or blocked whenever there is more than one way to continue. Whenever the user must choose (an approach, a trade-off, anything you should not decide alone), record a decision step (cause = what must be decided and why, options = at least 2 of { option, note }, interim = what you do meanwhile), then keep working on what does not depend on it; do this also before you end a turn with a question to the user. The user chooses by pressing a button in the pane, which sends a prompt from the step-flow plugin starting with \"결정 (\", \"Decision (\", \"진행 (\" or \"Go ahead (\": that is the user's own choice and is already recorded, so continue with it without asking again and without calling mcp__step-flow__decided; but a choice on an old step may be stale, so check that it still applies to the current state before you change anything, and never undo later work without asking the user first; if you refuse a pane choice, reopen it by calling mcp__step-flow__decided with that step's id and choice 0, then tell the user. If the user answers in chat instead, call mcp__step-flow__decided with the step id and the chosen option number. Before you tell the user the task is finished, or end a long run, name every open item in your message: decisions still pending, choices still open on failures, and blocked steps with the work each one held up. When the work for one prompt splits into two or more independent lines of work (parallel subagents, separate tasks you switch between), give every step of one line the same short branch name in branch, and leave branch out on the main line. A branch name stays for the whole session: when a later prompt continues the work of an earlier branch, use exactly the same branch name again. detail is longer notes (what you checked, numbers, file paths, commands) the user sees when they open the step: give a fuller detail on every non-trivial step. Keep title under 40 characters and write in the user's language."
+
+// The branch names recorded so far, the most recently used first (at most BRANCH_NAMES), as one sentence; '' when there are none.
+const BRANCH_NAMES = 12
+const branchNames = (list: StepNode[]) => {
+  const names = [...new Set(list.map(n => n.branch).filter((b): b is string => !!b).reverse())].slice(0, BRANCH_NAMES)
+
+  return names.length ? ` Branch names so far: ${names.map(b => JSON.stringify(b)).join(', ')}.` : ''
+}
 
 const MAX = 200
+const PROMPT_KEEP = 100
+const PROMPT_CHARS = 4000
+const PROMPT_DEDUP_MS = 2000
+const BRANCH_CHARS = 40
 const BTW_KEEP = 50
 const BTW_RULES =
   "You answer a side question about an ongoing Claude Code session. Use only the transcript and work log given; if the answer is not there, say you don't know. You cannot run tools or change anything. Answer briefly, in the language of the question. The answer is rendered as markdown in a narrow side pane, so keep it short and use at most simple bullet lists and bold, no headings or tables."
@@ -68,6 +89,8 @@ const asTheme = (v: unknown) =>
   typeof v === 'number' && THEME_IDS.includes(v) ? v : DEFAULT_THEME
 
 const clip = (s: string, max: number) => (s.length > max ? s.slice(0, max) : s)
+// At most `max` characters, counted as whole characters (a surrogate pair is never cut).
+const firstChars = (s: string, max: number) => [...s].slice(0, max).join('')
 const jsonText = (v: unknown) => {
   try {
     return JSON.stringify(v) ?? ''
@@ -130,6 +153,7 @@ const nodeLog = (n: StepNode, t: Strings) => {
 }
 
 let btwSeq = 0
+let promptSeq = 0
 // The pane's size as last drawn when it is docked (rows 0 otherwise). Drawing is pure, so it is no state: the
 // render hook leaves it here for the ui.scroll hook, which only needs it between two draws of the same module.
 let dock = { cols: 0, rows: 0 }
@@ -156,20 +180,39 @@ const weight = (n: StepNode, cols: number) =>
         0,
       ))
 
-// Nodes the list views draw, under the tree limit: oldest done nodes go first, then the oldest of
-// the rest; the newest node, open choices and unresolved failures (their ids serve `resolve`) always stay.
-const visible = (list: StepNode[], cols: number) => {
-  let total = list.reduce((w, n) => w + weight(n, cols), 0)
-  const newest = list[list.length - 1]
-  const skip = new Set<string>()
-  for (const n of [...list.filter(x => x.status === 'done'), ...list.filter(x => x.status !== 'done')]) {
-    if (total <= TREE_BUDGET) break
-    if (n === newest || isKept(n)) continue
-    skip.add(n.id)
-    total -= weight(n, cols)
-  }
+// Rough serialized size of a prompt row: its drawn lines padded to the pane width.
+const promptWeight = (p: PromptNode, cols: number) => 800 + 2 * cols * promptLines(p.text, cols).length
 
-  return { shown: list.filter(n => !skip.has(n.id)), hidden: skip.size }
+// Nodes the list views draw, under the tree limit. Groups (a prompt and its steps) go oldest first: the done steps of a
+// group, then its prompt when no step of it is left to show. Still over: the same walk over the other steps. The
+// newest node, open choices and unresolved failures (their ids serve `resolve`) always stay; so does the newest prompt,
+// and every prompt with a shown step, so no step loses its root.
+const visible = (list: StepNode[], cols: number, all: PromptNode[] = []) => {
+  let total = list.reduce((w, n) => w + weight(n, cols), 0) + all.reduce((w, p) => w + promptWeight(p, cols), 0)
+  const newest = list[list.length - 1]
+  const newestPrompt = all[all.length - 1]
+  const groups = groupSteps(all, list)
+  const skip = new Set<string>()
+  const gone = new Set<string>()
+  const sweep = (hideable: (n: StepNode) => boolean) => {
+    for (const g of groups) {
+      if (total <= TREE_BUDGET) return
+      for (const n of g.steps) {
+        if (total <= TREE_BUDGET) break
+        if (!hideable(n) || n === newest || isKept(n)) continue
+        skip.add(n.id)
+        total -= weight(n, cols)
+      }
+      if (g.prompt && g.prompt !== newestPrompt && !gone.has(g.prompt.id) && g.steps.every(n => skip.has(n.id))) {
+        gone.add(g.prompt.id)
+        total -= promptWeight(g.prompt, cols)
+      }
+    }
+  }
+  sweep(n => n.status === 'done')
+  sweep(n => n.status !== 'done')
+
+  return { shown: list.filter(n => !skip.has(n.id)), hidden: skip.size, shownPrompts: all.filter(p => !gone.has(p.id)) }
 }
 
 // What the pane draws from, as read from state; the render and ui.scroll hooks build the same layout from it.
@@ -178,6 +221,7 @@ type View = {
   ui: FullUi
   t: Strings
   list: StepNode[]
+  prompts: PromptNode[]
   themeId: number
   selectedId: string
   btwList: BtwEntry[]
@@ -194,40 +238,63 @@ type View = {
 }
 
 const selectedNode = (v: View) => v.list.find(n => n.id === v.selectedId)
-// List view: the latest exchange overall; detail view: the latest one asked on that node.
+const selectedPrompt = (v: View) => v.prompts.find(p => p.id === v.selectedId)
+// A step or a prompt is open in the detail view.
+const detailOpen = (v: View) => !!(selectedNode(v) ?? selectedPrompt(v))
+// List view: the latest exchange overall; detail view: the latest one asked on that step or prompt.
 // A closed exchange is not shown, and no older one takes its place (closing closes them all).
 const lastExchange = (v: View) => {
-  const node = selectedNode(v)
+  const node = selectedNode(v) ?? selectedPrompt(v)
   const last = node ? v.btwList.findLast(x => x.nodeId === node.id) : v.btwList[v.btwList.length - 1]
 
   return last?.closed ? undefined : last
 }
 const blank = ({ Box }: FullUi): Unit => ({ rows: 1, el: <Box height={1} /> })
 
+const PICKER_ROWS = 1 + THEME_IDS.length + 1 // title, the options, the close button
+// Summary, picker when open, rule and the one row of the question input.
+const footerOf = (v: View) => {
+  const summaryRows = wrapRows(summaryText(v.list, v.t), v.cols - 2)
+
+  return { summaryRows, footerRows: summaryRows + (v.pickerOpen ? PICKER_ROWS : 0) + 2 }
+}
+
 // The current view as units: back + detail, the empty text, or the hidden note + the theme's rows.
 const viewUnits = (v: View): Unit[] => {
   const { ui, t, list, cols } = v
   const { Box, Text, Button } = ui
-  const { shown, hidden } = visible(list, cols)
-  const ctx: Ctx = { ui, list: shown, all: list, width: cols, t, select: v.select, decide: v.decide, pinned: v.rows > 0 }
+  const { shown, hidden, shownPrompts } = visible(list, cols, v.prompts)
+  const { footerRows } = footerOf(v)
+  const ctx: Ctx = {
+    ui,
+    list: shown,
+    all: list,
+    width: cols,
+    t,
+    select: v.select,
+    decide: v.decide,
+    pinned: v.rows > 0,
+    rows: v.rows > 0 ? Math.max(0, v.rows - footerRows) : 0,
+  }
   const node = selectedNode(v)
+  const back: Unit = { rows: 1, el: <Box><Button key="back" onPress={v.back}>{t.back}</Button></Box>, pin: true }
   if (node) {
-    const start = list[list.indexOf(node) - 1]?.ts ?? node.ts
+    // The time since whatever came just before: the step before it, or the prompt it answers.
+    const before = [list[list.indexOf(node) - 1]?.ts, v.prompts.findLast(p => p.ts <= node.ts)?.ts].filter((x): x is number => x !== undefined)
+    const start = before.length ? Math.max(...before) : node.ts
     const minutes = Math.floor((node.ts - start) / 60000)
     const span = `${hhmm(start)} ~ ${hhmm(node.ts)} (${minutes < 1 ? t.lessThanMinute : t.minutes(minutes)})`
 
-    return [
-      { rows: 1, el: <Box><Button key="back" onPress={v.back}>{t.back}</Button></Box>, pin: true },
-      blank(ui),
-      ...detail(ctx, node, span, list.length - 1 - list.indexOf(node)),
-    ]
+    return [back, blank(ui), ...detail(ctx, node, span, list.length - 1 - list.indexOf(node))]
   }
-  if (list.length === 0) return [{ rows: wrapRows(t.empty, cols), el: <Text dimColor>{t.empty}</Text> }]
+  const prompt = selectedPrompt(v)
+  if (prompt) return [back, blank(ui), ...promptDetail(ctx, prompt)]
+  if (list.length === 0 && v.prompts.length === 0) return [{ rows: wrapRows(t.empty, cols), el: <Text dimColor>{t.empty}</Text> }]
   const note = t.hidden(hidden)
 
   return [
     ...(hidden > 0 ? [{ rows: wrapRows(note, cols), el: <Text dimColor>{note}</Text> }] : []),
-    ...(UNITS[v.themeId]?.(ctx) ?? []),
+    ...(shownPrompts.length ? withPrompts(ctx, v.themeId, shownPrompts) : (UNITS[v.themeId]?.(ctx) ?? [])),
   ]
 }
 
@@ -333,7 +400,6 @@ const cap = (v: View): Unit => ({
 
 // Docked pane: the body is `rows` tall, a window over the content on top and the footer under it.
 // Row heights are estimates (wrapRows for texts, one per list row); the window cuts between units.
-const PICKER_ROWS = 1 + THEME_IDS.length + 1 // title, the options, the close button
 const layoutOf = (v: View) => {
   const last = lastExchange(v)
   const qa = last && exchange(v, last)
@@ -343,9 +409,7 @@ const layoutOf = (v: View) => {
   const fixed = all.filter(u => u.pin)
   const body = all.filter(u => !u.pin)
   const pinnedRows = fixed.reduce((n, u) => n + u.rows, 0)
-  const summaryRows = wrapRows(summaryText(v.list, v.t), v.cols - 2)
-  // summary, picker, rule and the one row of the question input
-  const footerRows = summaryRows + (v.pickerOpen ? PICKER_ROWS : 0) + 2
+  const { summaryRows, footerRows } = footerOf(v)
   const regionRows = Math.max(1, v.rows - footerRows - pinnedRows)
   // When the content does not fit, a double rule scrolls in first and last, so the very top and the very
   // bottom can be seen. Fit is measured without them, so adding them cannot flip the answer.
@@ -385,6 +449,7 @@ const viewOf = async ($: any, d: typeof dock): Promise<View> => {
     ui: $.ui.resolve({ surface: 'terminal', component: 'Pane' }),
     t: tr(await localeOf($)),
     list,
+    prompts: await read($, prompts),
     themeId: asTheme(await read($, theme)),
     selectedId,
     btwList: await read($, btw),
@@ -418,13 +483,13 @@ const reveal = async ($: any, key: string) => {
     top = l.starts[at] ?? 0
     bottom = end(at)
   }
-  const detailOpen = v.list.some(n => n.id === v.selectedId)
-  const from = windowStart(detailOpen ? await read($, detailView) : await read($, listView), l)
+  const inDetail = detailOpen(v)
+  const from = windowStart(inDetail ? await read($, detailView) : await read($, listView), l)
   if (top >= from && bottom <= from + l.regionRows) return 'shown'
   // A row taller than the window stops at its own start, not at the next row's.
   const offset = Math.min(Math.max(top < from ? l.snapDown(top) : Math.min(l.snapUp(bottom - l.regionRows), top), 0), l.end)
   const moved = { offset, follow: offset >= l.end }
-  if (detailOpen) await update($, detailView, () => moved)
+  if (inDetail) await update($, detailView, () => moved)
   else await update($, listView, () => moved)
 
   return 'moved'
@@ -517,6 +582,7 @@ export const register: Register = on => {
           interim: { type: 'string' },
           okReason: { type: 'string' },
           notDone: { type: 'array', items: { type: 'string' } },
+          branch: { type: 'string' },
         },
         required: ['title', 'status'],
       },
@@ -573,7 +639,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'flow-theme',
       description: t.flowThemeDesc,
-      argumentHint: '[1|2|3|4|5|7]',
+      argumentHint: '[1|2|3|4|5|7|8|9|10]',
       immediate: true,
     })
     const stored = asTheme(await $.store.get('theme'))
@@ -583,8 +649,43 @@ export const register: Register = on => {
     return next(e)
   })
 
+  on('turn.complete', async ($, e, next) => {
+    if (e.turnId) await update($, lastTurn, () => ({ turnId: e.turnId, at: Date.now() }))
+
+    return next(e)
+  })
+
   // prompt.compose is bypassed on managed machines, so the reminder rides each typed prompt as hidden context.
-  on('prompt.submit', ($, e, next) => next(e.command ? e : { ...e, context: [...(e.context ?? []), REMINDER] }))
+  // The prompts the user typed (or sent from the phone or web client) are the roots of the list; what the pane, a command,
+  // a schedule or a notification sends is not.
+  on('prompt.submit', async ($, e, next) => {
+    const ts = Date.now()
+    const r = await next(e.command ? e : { ...e, context: [...(e.context ?? []), REMINDER + branchNames(await read($, nodes))] })
+    const kind = e.origin?.kind
+    // What entered, as the hooks beneath may have rewritten it.
+    const text = firstChars(str(r.text || e.text), PROMPT_CHARS)
+    if (r.drop === undefined && (kind === 'composer' || kind === 'bridge') && !e.command && !e.isMeta && text) {
+      // The engine may raise prompt.submit a second time for a prompt typed over a running turn
+      // when it leaves the queue right after that turn. Drop that replay once and clear `over`
+      // so a later intentional repeat is still recorded.
+      const last = await read($, lastTurn)
+      const inWindow = !!last.turnId && ts >= last.at && ts - last.at <= PROMPT_DEDUP_MS
+      await update($, prompts, l => {
+        const i = inWindow ? l.findIndex(p => p.over && p.over === last.turnId && p.text === text) : -1
+        const hit = i >= 0 ? l[i] : undefined
+        if (hit) {
+          const { over: _, ...rest } = hit
+
+          return l.map((p, idx) => (idx === i ? rest : p))
+        }
+        const node: PromptNode = { id: `prompt:${ts}-${++promptSeq}`, ts, at: hhmm(ts), text, ...(e.turnId ? { over: e.turnId } : {}) }
+
+        return [...l, node].slice(-PROMPT_KEEP)
+      })
+    }
+
+    return r
+  })
 
   on('command.run', { command: 'flow' }, async $ => {
     const t = tr(await localeOf($))
@@ -595,6 +696,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'flow-clear' }, async $ => {
     await update($, nodes, () => [])
+    await update($, prompts, () => [])
     await update($, selected, () => '')
     await update($, listView, () => ({ offset: 0, follow: true }))
     // An answer about cleared steps must not stay on screen.
@@ -645,6 +747,7 @@ export const register: Register = on => {
     const fix = str(input.fix)
     const detail = str(input.detail)
     const interim = str(input.interim)
+    const branch = firstChars(str(input.branch), BRANCH_CHARS)
     const okReason = str(input.okReason)
     const givenNotDone = Array.isArray(input.notDone) ? input.notDone : []
     const notDone = givenNotDone.map(str)
@@ -722,6 +825,7 @@ export const register: Register = on => {
       ...(attempts.length ? { attempts } : {}),
       ...(fix ? { fix } : {}),
       ...(detail ? { detail } : {}),
+      ...(branch ? { branch } : {}),
       ...(status === 'deferred' ? { okReason } : {}),
       ...(status === 'blocked' ? { notDone } : {}),
       ...(isDecision ? { options, interim } : {}),
@@ -866,12 +970,12 @@ export const register: Register = on => {
     if (d.rows <= 0) return next(e)
     const v = await viewOf($, d)
     const l = layoutOf(v)
-    const detailOpen = v.list.some(n => n.id === v.selectedId)
-    const from = windowStart(detailOpen ? await read($, detailView) : await read($, listView), l)
+    const inDetail = detailOpen(v)
+    const from = windowStart(inDetail ? await read($, detailView) : await read($, listView), l)
     const target = from + e.by
     const offset = Math.min(e.by > 0 ? l.snapUp(target) : l.snapDown(Math.max(0, target)), l.end)
     const moved = { offset, follow: offset >= l.end }
-    if (detailOpen) await update($, detailView, () => moved)
+    if (inDetail) await update($, detailView, () => moved)
     else await update($, listView, () => moved)
 
     return {}
@@ -892,6 +996,7 @@ export const register: Register = on => {
     const { Box, Text, Button, Input, Select } = ui
     const t = tr(await localeOf($))
     const list = (await read($, nodes)).map(norm)
+    const promptList = await read($, prompts)
     const themeId = asTheme(await read($, theme))
     const selectedId = await read($, selected)
     const btwList = await read($, btw)
@@ -958,7 +1063,7 @@ export const register: Register = on => {
         else await release()
       }, revert)
     }
-    const node = list.find(n => n.id === selectedId)
+    const node = list.find(n => n.id === selectedId) ?? promptList.find(p => p.id === selectedId)
     const back = async () => {
       await select('')
       if (!pinned) await $.ui.scroll({ in: PANE, to: { key: node?.id ?? '' } }).catch(() => {})
@@ -968,13 +1073,14 @@ export const register: Register = on => {
     }
     // Closing hides the exchange everywhere and no older one takes its place; a late answer stays hidden too.
     const close = () => update($, btw, l => l.map(x => ({ ...x, closed: true as const })))
-    const view: View = { ui, t, list, themeId, selectedId, btwList, pickerOpen, bg, cols: bodyColumns, rows: size.rows, select, decide, back, close }
+    const view: View = { ui, t, list, prompts: promptList, themeId, selectedId, btwList, pickerOpen, bg, cols: bodyColumns, rows: size.rows, select, decide, back, close }
 
     const submit = async (raw: string) => {
       const q = raw.trim()
       const id = `${Date.now()}-${++btwSeq}`
       const sel = await read($, selected)
-      const nodeId = (await read($, nodes)).some(n => n.id === sel) ? sel : undefined
+      const nodeId =
+        (await read($, nodes)).some(n => n.id === sel) || (await read($, prompts)).some(p => p.id === sel) ? sel : undefined
       // Docked: a new question puts its exchange in view until the person scrolls; a late answer needs no move.
       const toEnd = async (asked: boolean) => {
         if (!pinned) return $.ui.scroll({ in: PANE, to: 'end' }).catch(() => {})

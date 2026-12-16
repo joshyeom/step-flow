@@ -26,7 +26,12 @@ export type StepNode = {
   options?: StepOption[]
   interim?: string
   decided?: { choice: number; ts: number }
+  // The line of work this step belongs to under its prompt; absent on the main line
+  branch?: string
 }
+
+// A prompt the user typed (not one the pane or a command sent)
+export type PromptNode = { id: string; ts: number; at: string; text: string; over?: string }
 
 // `ask`: a question was just asked and the person has not scrolled since; show it at the top if its exchange is taller than the window.
 export type ViewWindow = { offset: number; follow: boolean; ask?: boolean }
@@ -47,6 +52,7 @@ declare module 'claude-code' {
   interface PluginState {
     'step-flow': {
       nodes: Shaped<StepNode[]>
+      prompts: Shaped<PromptNode[]>
       theme: number
       selected: string
       btw: BtwEntry[]
@@ -58,6 +64,8 @@ declare module 'claude-code' {
       // Top row of the window over the list view / detail view, and whether it keeps to the end.
       listView: ViewWindow
       detailView: ViewWindow
+      // The last turn that finished and when (ms).
+      lastTurn: { turnId: string; at: number }
     }
   }
 }

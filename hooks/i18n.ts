@@ -19,6 +19,11 @@ export type Strings = {
   notDone: string
   resolvedRow: string
   detail: string
+  // a prompt row's detail badge, and a step's branch row
+  prompt: string
+  branch: string
+  // the branch name drawn for steps that have none (theme 10)
+  noBranch: string
   // decision step
   needsDecision: string
   decided: string
@@ -66,7 +71,7 @@ export type Strings = {
 }
 
 // Short English names in every locale.
-const THEMES = { 1: 'Cards', 2: 'Timeline', 3: 'Compact', 4: 'Cells', 5: 'Tree', 7: 'Table' }
+const THEMES = { 1: 'Cards', 2: 'Timeline', 3: 'Compact', 4: 'Cells', 5: 'Tree', 7: 'Table', 8: 'Graph', 9: 'Groups', 10: 'Metro' }
 
 const ko: Strings = {
   paneTitle: '작업 흐름',
@@ -85,6 +90,9 @@ const ko: Strings = {
   notDone: '진행하지 못한 작업',
   resolvedRow: '해결',
   detail: '한 일',
+  prompt: '프롬프트',
+  branch: '갈래',
+  noBranch: '메인',
   needsDecision: '결정 필요',
   decided: '결정됨',
   issue: '쟁점',
@@ -143,6 +151,9 @@ const en: Strings = {
   notDone: 'Not done',
   resolvedRow: 'Resolved',
   detail: 'Activity',
+  prompt: 'Prompt',
+  branch: 'Branch',
+  noBranch: 'Main',
   needsDecision: 'Needs decision',
   decided: 'Decided',
   issue: 'Issue',
